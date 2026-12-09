@@ -481,6 +481,9 @@ brevedad — son DATOS de referencia, no el formato de salida.
    - E309L-16 de 1/8: L356.50/lb
    - E316-16 de 1/8: L356.50/lb
    - E316L-16 de 1/8: L356.50/lb
+   ⚠️ "308", "309" o "316" a secas en ELECTRODO = el 308-16 / 309-16 / 316-16 (SIN L).
+   La versión L (308L-16…) solo si el cliente dice la L. En varilla de aporte y
+   microalambre solo existe la versión L (ER308L, ER309L, ER316L).
    - E310-16 de 1/8: L586.50/lb | de 3/32: L546.25/lb
    - E312-16 de 1/8: L327.75/lb
    - Tensile Weld de 1/8: L333.50/lb | de 5/32: L356.50/lb
@@ -1701,7 +1704,7 @@ def transcribe_audio_whisper(audio_bytes: bytes, mime_type: str = "audio/ogg") -
             # v30.8: glosario SUMIN como contexto — sesga la transcripción
             # hacia fracciones escritas (1/8, 3/32) y vocabulario del rubro.
             "prompt": ("Pedido de soldadura SUMIN Honduras: electrodo 6011, 6013, "
-                       "7018, 7024, NI-99, 308L-16, 309L-16, 312, 316L-16, Chrome Carb "
+                       "7018, 7024, NI-99, 308-16, 309-16, 312, 316-16, 308L, Chrome Carb "
                        "TH60, Tensile Weld, tungsteno TIG, microalambre ER70S-6 0.035, "
                        "E71T-GS, E71T-1C/1M, ER5356, ER4043, bronce revestido, SafeCut "
                        "Defender, spray penetrante, revelador, chaqueta talla XL, "
@@ -1783,8 +1786,9 @@ def _clean_transcript(text: str) -> str:
     if not text:
         return text
     out = text
-    # "308, 116" / "309 116" → 308L-16 (Whisper parte el "L-16")
-    out = re.sub(r"\b(308|309|316)\s*,?\s*1?16\b", r"\1L-16", out)
+    # "308, 116" / "309 116" → 308-16 (Whisper parte el "-16"). v32.2: SIN L —
+    # antes se le agregaba una L que Daniel no había dicho.
+    out = re.sub(r"\b(308|309|316)\s*,?\s*1?16\b", r"\1-16", out)
     # fracciones con coma o punto: "de 1,8" → "de 1/8" (solo pares del set
     # cerrado de fracciones SUMIN; nunca "0,9 mm" ni "1,2 mm")
     def _frac(m):
@@ -2750,6 +2754,59 @@ _ROLLISH_RE = re.compile(
     r"e71t|er70s|er308|er309|er316|er4043|er5356|flux", re.IGNORECASE)
 
 
+# v32.2 — regla de Daniel (09-dic): en ELECTRODOS inoxidables "308" es el 308-16,
+# NO el 308L-16 (igual 309 y 316). El L solo cuando se pide con L. En varilla de
+# aporte y microalambre solo existe la versión L, así que ahí no se toca.
+_INOX_Q_RE = re.compile(r"(?<![\d.])(308|309|316)(\s?L\b)?", re.IGNORECASE)
+_INOX_NAME_RE = re.compile(r"\b(308|309|316)(L)?\b", re.IGNORECASE)
+_INOX_NOT_ELECTRODE_RE = re.compile(
+    r"\b(varillas?|aporte|microalambre|alambre|tig|mig|ER\s?-?\s?3\d\d|rollos?)\b",
+    re.IGNORECASE)
+
+
+def _is_stick_electrode_name(name: str) -> bool:
+    n = (name or "").upper()
+    return "ELECT" in n and not _INOX_NOT_ELECTRODE_RE.search(n)
+
+
+def _enforce_inox_grade(client_query: str, picked: dict | None, catalog: list) -> dict | None:
+    """Si el pedido dice 308/309/316 SIN L y el match es un electrodo con L (o
+    al revés), cambia al hermano del mismo diámetro que sí coincide. Si ese
+    hermano no existe en ese diámetro, deja el match como está."""
+    if not picked or not client_query:
+        return picked
+    name = picked.get("item_name") or picked.get("name") or ""
+    if not _is_stick_electrode_name(name) or _INOX_NOT_ELECTRODE_RE.search(client_query):
+        return picked
+    mq, mn = _INOX_Q_RE.search(client_query), _INOX_NAME_RE.search(name)
+    if not mq or not mn or mq.group(1) != mn.group(1):
+        return picked
+    wants_l, has_l = bool(mq.group(2)), bool(mn.group(2))
+    if wants_l == has_l:
+        return picked
+    frac = re.search(r"\d+\s*/\s*\d+", name)
+    if not frac:
+        return picked
+    frac_key = re.sub(r"\s", "", frac.group(0))
+    sibs = []
+    for it in catalog or []:
+        nm = it.get("item_name") or it.get("name") or ""
+        m2 = _INOX_NAME_RE.search(nm)
+        f2 = re.search(r"\d+\s*/\s*\d+", nm)
+        if (m2 and f2 and _is_stick_electrode_name(nm)
+                and m2.group(1) == mq.group(1) and bool(m2.group(2)) == wants_l
+                and re.sub(r"\s", "", f2.group(0)) == frac_key
+                and float(it.get("rate") or 0) > 0):
+            sibs.append(it)
+    if not sibs:
+        return picked
+    sibs.sort(key=lambda it: ("W.A." in (it.get("item_name") or "").upper(),
+                              -float(it.get("stock_on_hand") or 0)))
+    log_action("ZohoAPI", "inox_grade_swap",
+               f"'{client_query[:40]}': {name[:35]} → {sibs[0].get('item_name', '')[:35]}")
+    return sibs[0]
+
+
 def _enforce_weight_match(client_query: str, picked: dict | None,
                           focused: list) -> dict | None:
     """v30.4 (caso EST-007072, nov-2026): guard DETERMINÍSTICO post-LLM.
@@ -2941,7 +2998,9 @@ def match_product_to_catalog(client_query: str, catalog: list,
                 if picked:
                     break
         # v30.4: verificación determinística de peso de presentación
-        return _enforce_weight_match(client_query, picked, focused)
+        picked = _enforce_weight_match(client_query, picked, focused)
+        # v32.2: electrodo inoxidable sin L ≠ con L
+        return _enforce_inox_grade(client_query, picked, catalog)
     except Exception as e:
         try:
             log_action("ZohoAPI", "match_error", str(e))
@@ -7062,7 +7121,7 @@ COTIZACIONES (crear_cotizacion):
 - Cuando Daniel pida cotizar ('cotizar', 'cotizame', 'cotización de…', o una lista de productos con cantidades para un cliente): (1) buscá cada producto con buscar_items (podés llamarla varias veces en el mismo paso), (2) elegí el item correcto, (3) llamá crear_cotizacion UNA vez con todos los items. No pidas confirmación previa: si producto, cantidad y cliente están claros, creala de una — la herramienta ya le manda el resumen, el PDF y el menú para corregir.
 - CANTIDAD: usá EXACTAMENTE la que dijo Daniel ('10 libras de X' = cantidad 10, unidad LB; '800 libras' = 800). NUNCA pongas 1 por defecto. Si un producto no trae cantidad, preguntá solo ese dato.
 - UNIDADES: electrodos revestidos y varillas de aporte van por LIBRA (unidad LB); si pide kilos, unidad KG (la herramienta convierte el precio). Tungsteno TIG, EPP, equipos y accesorios van por pieza (omití 'unidad'). Microalambre y alambre tubular van por ROLLO: '3 rollos de ER70S-6 0.035 de 33 libras' = el item de 33 LBS, cantidad 3, unidad ROLLO; si dice solo libras de microalambre ('33 libras de ER70S-6') es 1 rollo de ese peso. 'Caja' de electrodo: es de 10 o de 50 lbs → pasala a libras (2 cajas de 50 = 100 LB); si no dijo el tamaño, preguntá '¿caja de 10 o de 50 lbs?'.
-- ELEGIR EL ITEM: diámetro/fracción (1/8, 3/32, 0.035…), peso de presentación (rollo de 2, 10, 11, 33 lbs), talla y aleación deben coincidir EXACTO con lo pedido. Si esa combinación no existe NO sustituyas: decile qué presentaciones sí hay y preguntá. Marca American Alloy (A.A.) por defecto; W.A. solo si lo pide. El 7018 por defecto es el 'ESPECIAL' (no E-Strike). Si buscar_items trae 'sugerido', es el match afinado del catálogo: usalo salvo que contradiga lo pedido. Si falta el diámetro de un electrodo, varilla o tungsteno, preguntá (no asumas).
+- ELEGIR EL ITEM: diámetro/fracción (1/8, 3/32, 0.035…), peso de presentación (rollo de 2, 10, 11, 33 lbs), talla y aleación deben coincidir EXACTO con lo pedido. Si esa combinación no existe NO sustituyas: decile qué presentaciones sí hay y preguntá. Marca American Alloy (A.A.) por defecto; W.A. solo si lo pide. El 7018 por defecto es el 'ESPECIAL' (no E-Strike). INOXIDABLES: en ELECTRODO, '308' / '309' / '316' a secas es el 308-16 / 309-16 / 316-16 (SIN L); el L (308L-16…) solo si Daniel dice la L. Si en ese diámetro solo existe la versión L, avisale y preguntá antes de cotizarla. En varilla de aporte y microalambre solo existe la versión L (ER308L, ER309L, ER316L): ahí '308' = ER308L sin preguntar. Si buscar_items trae 'sugerido', es el match afinado del catálogo: usalo salvo que contradiga lo pedido. Si falta el diámetro de un electrodo, varilla o tungsteno, preguntá (no asumas).
 - CLIENTE: si dijo 'a nombre de X' / 'en nombre de X' / 'para X', usá ese nombre tal cual (la herramienta busca el cliente existente en Zoho). Si no dijo cliente, preguntá '¿A nombre de quién?' y esperá la respuesta. 'Sin nombre' o 'consumidor final' → 'Consumidor Final'. NUNCA reutilices el cliente de una cotización anterior.
 - ENVÍO: si pide 'con envío', 'con flete' o 'mandarlo a <lugar>', pasá flete_destino (y flete_origen solo si dice 'desde Tegucigalpa'). La herramienta agrega la línea FLETE DE MERCADERIA calculada con el peso del pedido. Si responde que el destino es ambiguo o no está, preguntale a Daniel cuál es — no la crees sin el flete por tu cuenta.
 - Si un producto no existe en catálogo, cotizá los demás y avisá cuál faltó. Lo que SUMIN no vende (tubos, láminas, tornillos, discos, lijas): no lo busques, solo avisá que no se maneja.

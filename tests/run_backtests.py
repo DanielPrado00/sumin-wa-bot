@@ -846,8 +846,9 @@ section("17. Limpieza de voz, cantidades y editar estimación (v31.7)")
 _t1 = main._clean_transcript(
     "Hola, ocupo una cotización nueva de NI99, de 1,8, 44 libras, "
     "150 libras de 6011, 1,8, y 22 libras de 308, 116, de 1,16.")
-check("transcript: fracciones con coma y 308,116 → 1/8, 308L-16, 1/16",
-      "1/8" in _t1 and "308L-16" in _t1 and "1/16" in _t1 and "1,8" not in _t1)
+check("transcript: fracciones con coma y 308,116 → 1/8, 308-16 (sin L), 1/16",
+      "1/8" in _t1 and "308-16" in _t1 and "308L" not in _t1
+      and "1/16" in _t1 and "1,8" not in _t1)
 check("transcript: Crown Car 532 → Chrome Carb 5/32",
       main._clean_transcript("precio por libra del Crown Car 532?")
       == "precio por libra del Chrome Carb 5/32?")
@@ -1259,6 +1260,46 @@ finally:
     for _k, _v in _o19.items():
         setattr(main, _k, _v)
     main.httpx.post, main.httpx.put = _o19_post, _o19_put
+
+
+# ─── 20. Inoxidables: 308 ≠ 308L en electrodos (v32.2) ──────────────────────
+section("20. Electrodo 308 sin L (v32.2)")
+
+_CI = [
+    {"item_id": "308_18", "item_name": "ELECTRODO 308-16 DE 1/8", "rate": 120, "stock_on_hand": 5301},
+    {"item_id": "308_18n", "item_name": "ELECTRODO INOX. 308-16 DE 1/8 N", "rate": 160, "stock_on_hand": 5},
+    {"item_id": "308_332", "item_name": "ELECTRODO 308-16 DE 3/32", "rate": 140, "stock_on_hand": 2878},
+    {"item_id": "308_564w", "item_name": "ELECTRODO 308-16 5/64 W.A.", "rate": 350, "stock_on_hand": 0},
+    {"item_id": "308L_18", "item_name": "ELECTRODO 308L-16 DE 1/8", "rate": 210, "stock_on_hand": 179},
+    {"item_id": "308L_116", "item_name": "ELECTRODO 308L-16 DE 1/16", "rate": 395, "stock_on_hand": 158},
+    {"item_id": "308L_332", "item_name": "ELECTRODO 308L-16 DE 3/32 A.A.", "rate": 210, "stock_on_hand": 88},
+    {"item_id": "316L_332", "item_name": "ELECTRODO ACERO/INOX. 316L-16 DE 3/32", "rate": 330, "stock_on_hand": 351},
+    {"item_id": "316_18", "item_name": "ELECTRODO 316-16 DE 1/8", "rate": 310, "stock_on_hand": 1953},
+    {"item_id": "316L_18", "item_name": "ELECTRODO 316L-16 DE 1/8", "rate": 310, "stock_on_hand": 55},
+    {"item_id": "v308L", "item_name": 'VARILLA DE APORTE ER308L 1/8" X 39"', "rate": 285, "stock_on_hand": 371},
+]
+_by = {i["item_id"]: i for i in _CI}
+_g = lambda q, k: main._enforce_inox_grade(q, _by[k], _CI)["item_id"]
+check("inox: 'electrodo 308 de 1/8' y el matcher dio 308L → 308-16 (el de más stock)",
+      _g("electrodo 308 de 1/8", "308L_18") == "308_18")
+check("inox: '308 de 3/32, 10 libras' ('libras' no cuenta como L) → 308-16",
+      _g("10 libras de 308 de 3/32", "308L_332") == "308_332")
+check("inox: pidió '308L de 1/8' y el matcher dio 308 → 308L-16",
+      _g("electrodo 308L de 1/8", "308_18") == "308L_18"
+      and _g("electrodo 308 L-16 1/8", "308_18") == "308L_18")
+check("inox: '316 de 1/8' con match 316L → 316-16",
+      _g("electrodo 316 1/8", "316L_18") == "316_18")
+check("inox: '308 de 1/16' solo existe en L → no se cambia (el agente avisa)",
+      _g("electrodo 308 de 1/16", "308L_116") == "308L_116")
+check("inox: '316 de 3/32' solo existe en L → no se cambia",
+      _g("316 de 3/32", "316L_332") == "316L_332")
+check("inox: varilla de aporte 308 → se queda en ER308L",
+      _g("varilla de aporte 308 de 1/8", "v308L") == "v308L")
+check("inox: ya coincidía → intacto",
+      _g("electrodo 308 de 1/8", "308_18") == "308_18"
+      and _g("308L 3/32", "308L_332") == "308L_332")
+check("inox: la regla está en el prompt del agente y en el de clientes",
+      "SIN L" in main._AGENT_SYSTEM and "(SIN L)" in main.SUMIN_SYSTEM)
 
 
 # ─── Resumen final ─────────────────────────────────────────────────────────
