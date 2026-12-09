@@ -1729,7 +1729,7 @@ def identify_product(image_bytes: bytes, mime_type: str = "image/jpeg") -> str:
     try:
         msg = claude.messages.create(
             model=SALES_BRAIN_MODEL,
-            max_tokens=400,
+            max_tokens=2500 if _is_adaptive_model(SALES_BRAIN_MODEL) else 400,
             system=SUMIN_SYSTEM,
             messages=[{"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": mime_type, "data": b64}},
@@ -1747,7 +1747,7 @@ def identify_product(image_bytes: bytes, mime_type: str = "image/jpeg") -> str:
                 {"type": "text", "text": "Identifica qué producto de soldadura/EPP/oxicorte es este. Dame nombre técnico, especificaciones visibles y si lo manejamos en SUMIN."}
             ]}]
         )
-    return msg.content[0].text
+    return _first_text(msg) or getattr(msg.content[0], "text", "")
 
 
 # v31.7: limpieza de transcripciones de Whisper ANTES de que el texto entre al
@@ -1921,76 +1921,114 @@ def bot_asked_city(response: str) -> bool:
     ])
     return (has_both and has_question) or asks_location
 
-SALES_BRAIN_MODEL = "claude-opus-4-6"           # v30: upgrade Sonnet → Opus 4.6
-SALES_BRAIN_FALLBACK_MODEL = "claude-sonnet-4-6"  # si Opus rate-limita
+# v32.0 (dic-2026): cerebro Opus 4.6 → Opus 5.5. Los modelos 4.7+/5.x usan
+# thinking ADAPTATIVO (thinking type 'enabled' devuelve 400) y la profundidad
+# se controla con output_config.effort. Cadena de respaldo automática: si el
+# modelo nuevo falla (id no habilitado, rate limit, parámetro rechazado) cae
+# al anterior conocido-bueno y lo deja en enfriamiento 10 min.
+# Ambos se pueden cambiar desde Render (Environment) sin tocar código.
+SALES_BRAIN_MODEL = os.environ.get("SALES_BRAIN_MODEL", "claude-opus-5-5")
+SALES_BRAIN_FALLBACK_MODEL = "claude-opus-4-6"     # anterior, conocido-bueno
+SALES_BRAIN_LAST_RESORT_MODEL = "claude-sonnet-4-6"
+AGENT_BRAIN_MODEL = os.environ.get("AGENT_BRAIN_MODEL", "claude-opus-5-5")
+_MODEL_COOLDOWN: dict = {}
+
+
+def _is_adaptive_model(model: str) -> bool:
+    """True para Claude 4.7+ / 5.x (thinking adaptativo siempre encendido)."""
+    nums = [int(t) for t in (model or "").split("-") if t.isdigit() and len(t) <= 2]
+    if not nums:
+        return False
+    major, minor = nums[0], (nums[1] if len(nums) > 1 else 0)
+    return (major, minor) >= (4, 7)
+
+
+def _brain_call(model: str, *, system, messages, max_tokens: int = 5500,
+                tools=None, effort: str = "high", budget: int = 4000,
+                thinking: bool = True):
+    """Una llamada al cerebro con los parámetros de thinking correctos para
+    la generación del modelo."""
+    kw = dict(model=model, system=system, messages=messages)
+    if tools:
+        kw["tools"] = tools
+    if _is_adaptive_model(model):
+        kw["max_tokens"] = max(max_tokens, 8000)   # el thinking cuenta dentro
+        kw["thinking"] = {"type": "adaptive"}
+        kw["output_config"] = {"effort": effort}
+    elif thinking:
+        kw["max_tokens"] = max_tokens
+        kw["thinking"] = {"type": "enabled", "budget_tokens": budget}
+    else:
+        kw["max_tokens"] = max_tokens
+    try:
+        return claude.messages.create(**kw)
+    except Exception as e:
+        # Red de seguridad: si la API rechaza el bloque de thinking/effort de un
+        # modelo adaptativo (cambian entre generaciones), reintentar una vez sin
+        # ellos — en 5.x el thinking adaptativo viene encendido por defecto.
+        if (_is_adaptive_model(model) and getattr(e, "status_code", None) == 400
+                and re.search(r"thinking|output_config|effort", str(e), re.IGNORECASE)):
+            log_action("Claude", f"retry_plain:{model}", str(e)[:160])
+            kw.pop("thinking", None)
+            kw.pop("output_config", None)
+            return claude.messages.create(**kw)
+        raise
+
+
+def _brain_chain(models: list) -> list:
+    """Modelos a intentar, sin repetidos y saltando los que están en
+    enfriamiento (salvo que no quede ninguno)."""
+    seen, out = set(), []
+    for m in models:
+        if m and m not in seen:
+            seen.add(m)
+            out.append(m)
+    live = [m for m in out if _MODEL_COOLDOWN.get(m, 0) <= time.time()]
+    return live or out[-1:]
+
+
+def _brain_mark_failed(model: str, err: Exception) -> None:
+    _MODEL_COOLDOWN[model] = time.time() + 600
+    log_action("Claude", f"brain_error:{model}", str(err)[:200])
+
+
+def _first_text(msg) -> str:
+    parts = [b.text for b in (getattr(msg, "content", None) or [])
+             if getattr(b, "type", None) == "text" and getattr(b, "text", "")]
+    return "\n".join(parts).strip()
 
 
 def claude_respond(system: str, conversation_history: list, new_message: str) -> str:
-    """v30 — main sales agent reply with Opus 4.6 + EXTENDED THINKING.
+    """Respuesta del agente de ventas (clientes).
 
-    v28.2: arrancamos con Sonnet 4.6 + extended thinking porque Daniel reportó
-    que el bot tomaba decisiones muy rápidas e ignoraba correcciones.
-
-    v30 (Daniel: 'auditá v1→v29.5, regresión'): el SUMIN_SYSTEM creció a ~10K
-    tokens (787 líneas, 22 NUNCA, 28 'Si el cliente') y Sonnet no estaba
-    siguiendo todas las reglas correctamente. Upgrade a Opus 4.6 — mejor
-    instruction-following sobre prompts largos, mejor razonamiento en
-    extended thinking, mejor disambiguation (microalambre vs electrodo,
-    corrección vs nombre cliente, etc.).
-
-    Tradeoff: ~5x costo por mensaje, +5-10s latencia. Vale la pena para el
-    canal principal de cotizaciones B2B. Si Opus rate-limita o falla,
-    fallback automático a Sonnet 4.6 (con thinking) y, en última instancia,
-    Sonnet 4.6 sin thinking.
-
-    Thinking budget = 4000 tokens. max_tokens debe ser >= budget + 1024.
+    v28.2 Sonnet 4.6 + thinking → v30 Opus 4.6 → v32.0 Opus 5.5 (thinking
+    adaptativo, effort medium por latencia). Respaldo: Opus 4.6 con thinking
+    → Sonnet 4.6 sin thinking como último recurso.
     """
     messages = conversation_history[-10:] + [{"role": "user", "content": new_message}]
-    msg = None
     # v30.2: override de modelo para backtesting (solo se setea vía /debug/chat).
     _model_override = getattr(_TEST_STATE, "model_override", None)
-    brain_model = _model_override or SALES_BRAIN_MODEL
-    # 1er intento: cerebro principal + extended thinking (best quality)
-    try:
-        msg = claude.messages.create(
-            model=brain_model,
-            max_tokens=5500,            # 4000 thinking + ~1500 output
-            thinking={"type": "enabled", "budget_tokens": 4000},
-            system=system,
-            messages=messages,
-        )
-        log_action("Claude", f"brain_ok:{brain_model}", f"history_len={len(messages)}")
-    except Exception as e:
-        # Backtest: con override NO hay fallback — el error debe quedar visible
-        # para no contaminar la comparación entre modelos.
-        if _model_override:
-            raise
-        # 2do intento: Sonnet 4.6 + extended thinking
-        log_action("Claude", "opus_fallback_sonnet", str(e)[:200])
+    if _model_override:
+        # Backtest: sin fallback — el error debe quedar visible.
+        msg = _brain_call(_model_override, system=system, messages=messages,
+                          effort="medium")
+        log_action("Claude", f"brain_ok:{_model_override}", f"history_len={len(messages)}")
+        return _first_text(msg)
+    msg = None
+    for model in _brain_chain([SALES_BRAIN_MODEL, SALES_BRAIN_FALLBACK_MODEL]):
         try:
-            msg = claude.messages.create(
-                model=SALES_BRAIN_FALLBACK_MODEL,
-                max_tokens=5500,
-                thinking={"type": "enabled", "budget_tokens": 4000},
-                system=system,
-                messages=messages,
-            )
-        except Exception as e2:
-            # 3er intento: Sonnet 4.6 SIN thinking (último recurso)
-            log_action("Claude", "thinking_fallback", str(e2)[:200])
-            msg = claude.messages.create(
-                model=SALES_BRAIN_FALLBACK_MODEL,
-                max_tokens=600,
-                system=system,
-                messages=messages,
-            )
-    # Find the first text block — when thinking is enabled, the response has
-    # both ThinkingBlock and TextBlock; we want only the visible text.
-    for block in msg.content:
-        if getattr(block, "type", None) == "text":
-            return block.text
-    # Fallback: stringify first block
-    return getattr(msg.content[0], "text", "") if msg.content else ""
+            msg = _brain_call(model, system=system, messages=messages, effort="medium")
+            log_action("Claude", f"brain_ok:{model}", f"history_len={len(messages)}")
+            break
+        except Exception as e:
+            _brain_mark_failed(model, e)
+    if msg is None:
+        log_action("Claude", "thinking_fallback", SALES_BRAIN_LAST_RESORT_MODEL)
+        msg = claude.messages.create(
+            model=SALES_BRAIN_LAST_RESORT_MODEL, max_tokens=600,
+            system=system, messages=messages,
+        )
+    return _first_text(msg)
 
 def get_conv_meta(state: dict, conv_key: str) -> dict:
     if 'conv_meta' not in state:
@@ -3498,7 +3536,7 @@ def _push_corrections_to_zoho_and_resend(
 
 def confirmation_agent(
     from_number: str, from_name: str, text: str, state: dict,
-    *, list_reply_id: str | None = None,
+    *, list_reply_id: str | None = None, on_ambiguous=None,
 ) -> None:
     """Handle the user's reply to a post-PDF confirmation prompt.
 
@@ -3622,6 +3660,12 @@ def confirmation_agent(
         return
 
     # Ambiguous
+    # v32.0: en los números internos, lo que no es confirmación ni corrección
+    # (otra consulta, un precio, etc.) lo contesta el agente en vez de "No entendí".
+    if on_ambiguous is not None and not list_reply_id and not awaiting_idx:
+        log_action("ConfirmAgent", "ambiguous_to_agent", text[:80])
+        on_ambiguous()
+        return
     wa_send(
         from_number,
         "No entendí. Respondé con *✅* si todo está bien, o con un número (1-"
@@ -3699,6 +3743,17 @@ def vision_agent(from_number: str, from_name: str, media_id: str, mime_type: str
             f"items={len(items)} excluded={len(excluded)} cust='{customer[:30]}' "
             f"no_diam={len(no_diam)} from={from_number}",
         )
+        if AGENT_QUOTES_ENABLED and from_number in INTERNAL_AGENT_NUMBERS:
+            # v32.0: la lista leída de la foto la cotiza el agente.
+            _txt = "[Pedido leído de una foto que mandó Daniel] " + synthetic_text
+            if no_diam:
+                _txt += (" — OJO: la lista NO trae diámetro para: "
+                         + "; ".join(no_diam[:5])
+                         + ". Preguntá el diámetro antes de cotizar esos.")
+            if excluded:
+                _txt += " (los excluidos ya se le avisaron)"
+            internal_agent_respond(from_number, from_name, _txt, state)
+            return
         if no_diam:
             meta_v = get_conv_meta(state, from_number)
             meta_v["pending_unit_q"] = {"request_text": synthetic_text,
@@ -5188,13 +5243,71 @@ def _qty_matches_explicit(rq: float, nums: set[float]) -> bool:
         if abs(rq - n) < 0.01:
             return True
         for f in _QTY_ACCEPT_FACTORS:
-            if abs(rq - n * f) < 0.05 or abs(rq - n / f) < 0.001:
+            if abs(rq - n * f) < 0.05:
                 return True
+        # v32.0 (bug): la división se aceptaba con TODOS los factores, así que
+        # '10 libras' ÷ 10 = 1 dejaba pasar una cantidad de 1 cuando el texto
+        # decía 10 (igual 50÷50, 33÷33, 25÷25, 11÷11, 2÷2). Solo LB→KG divide.
+        if abs(rq - n / 2.20462) < 0.001:
+            return True
     for a in nums:
         for b in nums:
             if abs(rq - a * b) < 0.01:
                 return True
     return False
+
+
+_PRESENTATION_WORDS_RE = re.compile(
+    r"\b(cajas?|rollos?|carretes?|bolsas?|paquetes?|presentaci[oó]n)\b", re.IGNORECASE)
+_MIG_HINT_RE = re.compile(
+    r"\b(E71T|ER70S|ER\s?\d{3,4}|microalambre|fluxcore|flux\s*cored?|cobrizado|"
+    r"mig|600\s*HT|chromium)\b", re.IGNORECASE)
+
+
+def _fix_presentation_as_qty(req: dict, text: str) -> dict:
+    """v32.0: '10 libras de 7018 de 1/8' → el extractor a veces devuelve
+    product='electrodo 7018 1/8 10 LBS', quantity=1, unit='CAJA' (lo lee como
+    UNA caja de 10 lbs) y la cotización salía con 1 libra. Si el texto dice
+    'N libras' y NO habla de caja/rollo, la cantidad es N libras."""
+    try:
+        q = float(req.get("quantity", 1) or 1)
+    except (TypeError, ValueError):
+        return req
+    unit = _normalize_unit(req.get("unit", "") or "")
+    prod = req.get("product", "") or ""
+    if q != 1 or unit not in ("CAJA", "LB", ""):
+        return req
+    if _PRESENTATION_WORDS_RE.search(text or "") or _MIG_HINT_RE.search(prod):
+        return req
+    m = _NAME_LBS_RE.search(prod)
+    if not m:
+        return req
+    n = m.group(1)
+    if not re.search(rf"(?<![\d.,/]){re.escape(n)}\s*(?:lbs?|libras?)\b", text or "",
+                     re.IGNORECASE):
+        return req
+    fixed = dict(req)
+    fixed["quantity"] = float(n)
+    fixed["unit"] = "LB"
+    fixed["product"] = re.sub(r"\s{2,}", " ", _NAME_LBS_RE.sub(" ", prod, count=1)).strip()
+    log_action("QuoteAgent", "qty_from_presentation",
+               f"'{prod[:50]}' 1 {unit or '?'} → {n} LB")
+    return fixed
+
+
+def _implicit_one_presentation(req: dict, nums: set[float]) -> bool:
+    """Cantidad 1 implícita y legítima: 'rollo de E71T-GS de 10 lbs' o 'caja de
+    50 lbs de 7018' sin decir cuántos — el número del texto es el PESO de la
+    presentación (queda en el product como 'N LBS'), no la cantidad."""
+    try:
+        if float(req.get("quantity", 1) or 1) != 1:
+            return False
+    except (TypeError, ValueError):
+        return False
+    if _normalize_unit(req.get("unit", "") or "") not in ("ROLLO", "CAJA"):
+        return False
+    m = _NAME_LBS_RE.search(req.get("product", "") or "")
+    return bool(m) and any(abs(float(m.group(1)) - n) < 0.01 for n in nums)
 
 
 def _explicit_qty_numbers(text: str) -> set[float]:
@@ -5336,6 +5449,17 @@ def _enforce_talla(query: str, item: dict | None, catalog: list) -> dict | None:
     return item
 
 
+def _state_is_fresh(st: dict, minutes: int = 30) -> bool:
+    """True si un estado pendiente (pending_quote / pending_unit_q) fue
+    creado hace menos de `minutes`. Sin fecha válida → viejo."""
+    from datetime import timedelta
+    try:
+        return (datetime.fromisoformat((st or {}).get("asked_at", ""))
+                >= datetime.now() - timedelta(minutes=minutes))
+    except (ValueError, TypeError):
+        return False
+
+
 def _puq_merge_text(puq: dict, text: str) -> str | None:
     """v31.4: combina la respuesta a una pregunta de unidad/caja con el pedido
     original. Solo si la pregunta es fresca (≤30 min) y la respuesta es corta
@@ -5415,6 +5539,7 @@ def quote_agent(from_number: str, from_name: str, text: str, state: dict):
                 added_not_found = list(pending.get("not_found", []))
                 added_unit_mm   = list(pending.get("unit_mismatches", []))
                 for req in extra_items:
+                    req = _fix_presentation_as_qty(req, text)
                     req_unit  = _normalize_unit(req.get("unit", ""))
                     zoho_item = zoho_search_item_for_quote(req["product"], requested_unit=req_unit)
                     if zoho_item and zoho_item.get("item_id"):
@@ -5559,10 +5684,13 @@ def quote_agent(from_number: str, from_name: str, text: str, state: dict):
             # 84 LB de un solo item. Si la cantidad extraída no está explícita
             # en el texto (ni como producto a×b, ej. 2 rollos × 33), PREGUNTAR
             # en vez de cotizar mal o defaultear 1 lb en silencio.
+            # v32.0: 'N libras de X' leído como 1 caja de N lbs → N libras.
+            req = _fix_presentation_as_qty(req, text)
             _rq = float(req.get("quantity", 1) or 1)
             # v31.8: acepta conversiones legítimas (KG×2.20462, cajas, rollos).
             # v31.9: se pregunta UNA sola vez; la respuesta del usuario manda.
             if (not _qty_matches_explicit(_rq, _explicit_nums)
+                    and not _implicit_one_presentation(req, _explicit_nums)
                     and puq_asks < 1):
                 qty_questions.append((req["product"], _rq))
                 continue
@@ -6255,8 +6383,20 @@ def calcular_flete(row: dict, peso_lbs: float | None, peso_original: str = "") -
 
 
 def _find_flete_zoho_item() -> dict | None:
-    for it in fetch_zoho_catalog():
-        if "FLETE" in (it.get("item_name") or "").upper():
+    """Item de VENTA del flete. v32.0 (bug): antes devolvía el PRIMER item con
+    'FLETE' en el nombre, y por orden alfabético ese es 'FLETE CIF PROVEEDOR'
+    (item de COMPRA, no vendible) — la línea de flete nunca quedaba bien en la
+    cotización. Ahora: 'FLETE DE MERCADERIA' exacto; si no, uno vendible."""
+    fletes = [it for it in fetch_zoho_catalog()
+              if "FLETE" in (it.get("item_name") or "").upper()]
+    for it in fletes:
+        if (it.get("item_name") or "").strip().upper() == "FLETE DE MERCADERIA":
+            return it
+    for it in fletes:
+        if "MERCADER" in (it.get("item_name") or "").upper():
+            return it
+    for it in fletes:
+        if it.get("can_be_sold") is True or it.get("item_type") == "sales":
             return it
     return None
 
@@ -6408,20 +6548,6 @@ CLIENT_ALIASES: dict[str, str] = {
 }
 
 
-def _tool_buscar_items(args: dict) -> dict:
-    catalog = fetch_zoho_catalog()
-    q = _normalize_query_for_search(args.get("query", "") or "")
-    out = []
-    for it in _prefilter_catalog(q, catalog, top_n=10):
-        rate = float(it.get("rate") or 0)
-        out.append({"item_id": it.get("item_id"), "nombre": it.get("item_name"),
-                    "sku": it.get("sku"), "unidad": it.get("unit"),
-                    "precio_base": rate, "precio_con_isv": round(rate * 1.15, 2),
-                    "stock": it.get("stock_on_hand"),
-                    "proveedor": it.get("vendor_name", "")})
-    return {"items": out}
-
-
 def _tool_costo_item(args: dict) -> dict:
     producto = args.get("producto", "") or ""
     catalog = fetch_zoho_catalog()
@@ -6570,11 +6696,223 @@ def _tool_ventas_item(args: dict) -> dict:
             "nota": "montos de factura sin ISV; cantidades en la unidad de cada línea"}
 
 
+# ─── v32.0: el agente interno también COTIZA ────────────────────────────────
+# Antes, en los números de Daniel las cotizaciones seguían pasando por el
+# pipeline viejo (extractor Haiku + regex), que es donde se perdían cantidades
+# ("10 libras" → 1), se caían las correcciones por nota de voz y no entraba el
+# flete. Ahora el cerebro grande entiende el pedido completo (con el contexto
+# de la conversación) y llama crear_cotizacion con items, cantidades, cliente
+# y destino de envío explícitos. Apagable con AGENT_QUOTES=off en Render.
+AGENT_QUOTES_ENABLED = os.environ.get("AGENT_QUOTES", "on").lower() in {"on", "1", "true", "yes"}
+
+
+def _agent_item_row(it: dict) -> dict:
+    rate = float(it.get("rate") or 0)
+    return {"item_id": it.get("item_id"), "nombre": it.get("item_name") or it.get("name"),
+            "sku": it.get("sku"), "unidad": it.get("unit"),
+            "precio_base": rate, "precio_con_isv": round(rate * 1.15, 2),
+            "stock": it.get("stock_on_hand"),
+            "proveedor": it.get("vendor_name", "")}
+
+
+def _tool_buscar_items(args: dict) -> dict:
+    catalog = fetch_zoho_catalog()
+    raw = args.get("query", "") or ""
+    q = _normalize_query_for_search(raw)
+    out = [_agent_item_row(it) for it in _prefilter_catalog(q, catalog, top_n=12)
+           if it.get("can_be_sold") is not False]
+    res = {"items": out}
+    # 'sugerido' = el matcher afinado del catálogo (reglas de marca, fracción,
+    # peso de presentación). El agente lo verifica contra lo pedido.
+    try:
+        m = match_product_to_catalog(
+            raw, catalog, requested_unit=_normalize_unit(args.get("unidad", "") or ""))
+        if isinstance(m, dict) and m.get("item_id"):
+            res["sugerido"] = _agent_item_row(m)
+    except Exception as e:
+        log_action("Agent", "sugerido_error", str(e)[:120])
+    return res
+
+
+def _agent_build_line(it: dict, by_id: dict) -> tuple[dict | None, str]:
+    """Convierte un item pedido por el agente en una línea de cotización.
+    Devuelve (linea, error)."""
+    cat = by_id.get(str(it.get("item_id") or ""))
+    if not cat:
+        return None, (f"item_id '{it.get('item_id')}' no existe en el catálogo — "
+                      "usá el item_id EXACTO que devuelve buscar_items")
+    name = cat.get("item_name", "") or ""
+    try:
+        qty = float(it.get("cantidad") or 0)
+    except (TypeError, ValueError):
+        qty = 0.0
+    if qty <= 0:
+        return None, f"{name}: cantidad inválida ({it.get('cantidad')!r})"
+    cat_unit = _normalize_unit(cat.get("unit", "") or "")
+    rate = float(cat.get("rate") or 0)
+    req_unit = _normalize_unit(it.get("unidad") or "") or cat_unit
+    unit = cat_unit
+    m_w = _NAME_LBS_RE.search(name)
+    if req_unit == cat_unit:
+        pass
+    elif req_unit in ("ROLLO", "UND") and cat_unit not in ("LB", "KG"):
+        pass   # se vende por pieza/rollo: la cantidad es el conteo
+    elif req_unit == "ROLLO" and cat_unit == "LB":
+        if not m_w:
+            return None, (f"{name}: se vende por libra y el nombre no trae el peso "
+                          "del rollo — pasá la cantidad en LB")
+        qty = qty * float(m_w.group(1))       # zoho_create_estimate lo muestra en ROLLO
+    elif req_unit == "LB" and cat_unit not in ("LB", "KG") and m_w:
+        k = qty / float(m_w.group(1))
+        if abs(k - round(k)) > 1e-6 or round(k) < 1:
+            return None, (f"{name}: viene en presentación de {m_w.group(1)} lbs; "
+                          f"{qty:g} lbs no es un número entero de unidades")
+        qty = float(round(k))
+    else:
+        conv = _convert_units(quantity=qty, requested_unit=req_unit,
+                              catalog_unit=cat_unit, catalog_rate=rate,
+                              product_name=name)
+        if conv is None:
+            return None, (f"{name}: no se puede cotizar en {req_unit} "
+                          f"(en catálogo se vende por {cat_unit or 'UND'})")
+        qty, rate, unit, _ = conv
+    if rate <= 0:
+        return None, f"{name}: no tiene precio cargado en Zoho"
+    return {"item_id": cat.get("item_id"), "name": name, "quantity": qty,
+            "rate": rate, "unit": unit or "UND"}, ""
+
+
+def _tool_crear_cotizacion(args: dict, ctx: dict) -> dict:
+    from_number = ctx.get("from_number", "")
+    state = ctx.get("state")
+    if ctx.get("quote_sent"):
+        return {"error": f"ya se creó {ctx.get('quote_number', 'la cotización')} en este "
+                         "turno — no la dupliques"}
+    cliente = (args.get("cliente") or "").strip()
+    if not cliente:
+        return {"error": "falta el cliente: preguntale a Daniel a nombre de quién "
+                         "(o usá 'Consumidor Final' si dijo sin nombre)"}
+    items_in = args.get("items") or []
+    if not isinstance(items_in, list) or not items_in:
+        return {"error": "no hay items"}
+    by_id = {str(it.get("item_id")): it for it in fetch_zoho_catalog()}
+    line_items, errores = [], []
+    for it in items_in:
+        line, err = _agent_build_line(it if isinstance(it, dict) else {}, by_id)
+        if line:
+            line_items.append(line)
+        else:
+            errores.append(err)
+    if errores:
+        return {"error": "NO se creó la cotización — corregí esto y volvé a llamar",
+                "detalles": errores}
+
+    # Flete: línea FLETE DE MERCADERIA con tarifa Expreco y peso del pedido
+    flete_info = None
+    dest = (args.get("flete_destino") or "").strip()
+    if dest:
+        origen = ("TEGUCIGALPA" if "teguc" in (args.get("flete_origen") or "").lower()
+                  else "SAN PEDRO SULA")
+        row, cands = _expreco_match_destino(dest, origen)
+        if row is None:
+            return {"error": "NO se creó la cotización: destino de flete no encontrado "
+                             "o ambiguo en el tarifario Expreco",
+                    "candidatos": cands,
+                    "nota": "preguntale a Daniel cuál destino es (o si la quiere sin flete)"}
+        peso = args.get("flete_peso_lbs")
+        try:
+            peso = float(peso) if peso else _estimate_order_weight_lbs(line_items)
+        except (TypeError, ValueError):
+            peso = _estimate_order_weight_lbs(line_items)
+        fcalc = calcular_flete(row, peso if peso and peso > 0 else None)
+        if fcalc["total"] is None:
+            return {"error": "NO se creó la cotización: para el flete hace falta el peso "
+                             "del envío (el pedido no trae peso) — preguntá las libras y "
+                             "pasalas en flete_peso_lbs"}
+        fitem = _find_flete_zoho_item()
+        if not fitem:
+            return {"error": "NO se creó la cotización: no encuentro el item "
+                             "'FLETE DE MERCADERIA' en Zoho"}
+        line_items.append({"item_id": fitem.get("item_id"),
+                           "name": fitem.get("item_name", "FLETE DE MERCADERIA"),
+                           "quantity": 1, "rate": round(float(fcalc["total"]), 2),
+                           "unit": fitem.get("unit", "") or "UND"})
+        flete_info = {"destino": row["destino"], "origen": row["origen"],
+                      "peso_lbs": peso, "monto_sin_isv": round(float(fcalc["total"]), 2)}
+        log_action("Agent", "flete_added_to_quote",
+                   f"{row['destino']} peso={peso} L{fcalc['total']}")
+
+    customer_name, _down, _msg = _authorize_pricebook(from_number, cliente)
+    estimate = zoho_create_estimate(customer_name, from_number, line_items)
+    if not estimate:
+        return {"error": "Zoho rechazó la cotización (no se creó). Revisá cliente e items."}
+    est_number = estimate.get("estimate_number", "—")
+    est_id = estimate.get("estimate_id", "")
+    total = float(estimate.get("total", 0.0) or 0.0)
+    ctx["quote_sent"] = True
+    ctx["quote_number"] = est_number
+
+    lines_txt = "\n".join(
+        f"  • {li['quantity']:g} {li.get('unit') or 'UND'} · {li['name']} — "
+        f"{li['rate'] * li['quantity'] * 1.15:,.2f} lempiras (con ISV)"
+        for li in line_items)
+    wa_send(from_number,
+            f"✅ *Cotización #{est_number}*\nA nombre de: {customer_name}\n\n"
+            f"{lines_txt}\n\n*Total (ISV incluido):* L{total:,.2f}\n\n"
+            f"📄 Enviando el PDF ahora...")
+    pdf_bytes = zoho_get_estimate_pdf(est_id)
+    if pdf_bytes:
+        wa_send_document(from_number, pdf_bytes, f"Cotizacion_SUMIN_{est_number}.pdf",
+                         f"Cotización #{est_number} — SUMIN")
+    else:
+        wa_send(from_number, f"(No se pudo generar el PDF automáticamente. La cotización "
+                             f"#{est_number} está registrada en Zoho.)")
+    if state is not None:
+        meta = get_conv_meta(state, from_number)
+        for _k in ("pending_quote", "pending_unit_q", "flete_ctx"):
+            meta.pop(_k, None)
+        zoho_customer_id = estimate.get("customer_id", "")
+        if zoho_customer_id:
+            _save_pending_confirmation(
+                meta, estimate_id=est_id, estimate_number=est_number,
+                customer_id=zoho_customer_id, customer_name=customer_name,
+                line_items=line_items, total=total)
+            _send_confirmation_prompt(from_number, line_items, total, est_number)
+        save_state(state)
+    resumen = "; ".join(f"{li['quantity']:g} {li.get('unit') or 'UND'} {li['name']}"
+                        for li in line_items)
+    ctx.setdefault("notes", []).append(
+        f"[Cotización #{est_number} creada para {customer_name}: {resumen}. "
+        f"Total L{total:,.2f}]")
+    log_action("Agent", "quote_created",
+               f"{est_number} → {customer_name} total=L{total:,.2f} items={len(line_items)}")
+    return {"ok": True, "estimate_number": est_number, "cliente": customer_name,
+            "total_con_isv": total, "lineas": resumen, "flete": flete_info,
+            "nota": "Ya se le envió a Daniel el resumen, el PDF y el menú de revisión. "
+                    "Respondé con UNA línea corta, sin repetir el detalle."}
+
+
 _AGENT_TOOL_DEFS = [
     {"name": "buscar_items",
-     "description": "Busca productos en el catálogo de Zoho (nombre, SKU, precio base y con ISV, stock).",
+     "description": "Busca productos en el catálogo de Zoho. Devuelve hasta 12 candidatos (item_id, nombre, unidad de venta, precio base y con ISV, stock) y, si lo hay, 'sugerido': el match del catálogo afinado. Llamala una vez por producto.",
      "input_schema": {"type": "object", "properties": {
-         "query": {"type": "string"}}, "required": ["query"]}},
+         "query": {"type": "string", "description": "Producto con aleación, diámetro y presentación, ej. 'electrodo 7018 1/8', 'microalambre ER70S-6 0.035 33 lbs'"},
+         "unidad": {"type": "string", "description": "Opcional: LB, UND, ROLLO o KG si Daniel la dijo"}},
+         "required": ["query"]}},
+    {"name": "crear_cotizacion",
+     "description": "Crea la cotización (estimación) en Zoho Books y le ENVÍA a Daniel por WhatsApp el resumen, el PDF y el menú para revisar items. Usala cuando producto, cantidad y cliente estén claros: UNA sola llamada con TODOS los items. Si devuelve error, NO se creó nada.",
+     "input_schema": {"type": "object", "properties": {
+         "cliente": {"type": "string", "description": "Nombre del cliente o empresa tal como lo dijo Daniel; 'Consumidor Final' si dijo sin nombre."},
+         "items": {"type": "array", "items": {"type": "object", "properties": {
+             "item_id": {"type": "string", "description": "item_id EXACTO devuelto por buscar_items"},
+             "cantidad": {"type": "number", "description": "Cantidad EXACTA que pidió Daniel, en la unidad indicada"},
+             "unidad": {"type": "string", "enum": ["LB", "KG", "ROLLO", "UND"],
+                        "description": "LB para electrodos y varillas por libra; KG si pidió kilos; ROLLO para microalambre (cantidad = número de rollos); omitir para lo que se vende por pieza"}},
+             "required": ["item_id", "cantidad"]}},
+         "flete_destino": {"type": "string", "description": "Ciudad o lugar del envío, SOLO si Daniel pidió envío/flete."},
+         "flete_origen": {"type": "string", "description": "Solo si dijo 'desde Tegucigalpa'. Por defecto San Pedro Sula."},
+         "flete_peso_lbs": {"type": "number", "description": "Peso del envío en libras, solo si Daniel lo dicta o si el pedido no tiene peso propio (accesorios)."}},
+         "required": ["cliente", "items"]}},
     {"name": "costo_item",
      "description": "SOLO INTERNO: costo de un producto — últimas entradas del proveedor (facturas u órdenes de compra, FOB y liquidado) y costo promedio en libros.",
      "input_schema": {"type": "object", "properties": {
@@ -6585,7 +6923,7 @@ _AGENT_TOOL_DEFS = [
          "proveedor": {"type": "string"}, "filtro": {"type": "string"}},
          "required": ["proveedor"]}},
     {"name": "calcular_flete_expreco",
-     "description": "Tarifa de flete Expreco a un destino (caja; base 5 lbs + exceso por libra). Origen San Pedro Sula salvo que se indique Tegucigalpa.",
+     "description": "Tarifa de flete Expreco a un destino (caja; base 5 lbs + exceso por libra). Origen San Pedro Sula salvo que se indique Tegucigalpa. Para consultas de flete sueltas; al cotizar usá flete_destino en crear_cotizacion.",
      "input_schema": {"type": "object", "properties": {
          "destino": {"type": "string"}, "peso_lbs": {"type": "number"},
          "origen": {"type": "string"}}, "required": ["destino"]}},
@@ -6602,8 +6940,10 @@ _AGENT_TOOL_DEFS = [
          "cliente_id": {"type": "string"}}, "required": ["producto", "desde", "hasta"]}},
 ]
 _AGENT_INTERNAL_ONLY_TOOLS = {"costo_item", "tabla_costos_proveedor", "ventas_item"}
+_AGENT_CTX_TOOLS = {"crear_cotizacion"}      # reciben el contexto del turno
 _AGENT_TOOL_FUNCS = {
     "buscar_items": _tool_buscar_items,
+    "crear_cotizacion": _tool_crear_cotizacion,
     "costo_item": _tool_costo_item,
     "tabla_costos_proveedor": _tool_tabla_proveedor,
     "calcular_flete_expreco": _tool_flete,
@@ -6613,90 +6953,155 @@ _AGENT_TOOL_FUNCS = {
 
 
 def _agent_tools_for(from_number: str) -> list:
+    tools = _AGENT_TOOL_DEFS
+    if not AGENT_QUOTES_ENABLED:
+        tools = [t for t in tools if t["name"] != "crear_cotizacion"]
     if from_number == DANIEL_PHONE:
-        return _AGENT_TOOL_DEFS
-    return [t for t in _AGENT_TOOL_DEFS
-            if t["name"] not in _AGENT_INTERNAL_ONLY_TOOLS]
+        return tools
+    return [t for t in tools if t["name"] not in _AGENT_INTERNAL_ONLY_TOOLS]
 
 
-def _dispatch_agent_tool(name: str, args: dict, from_number: str) -> dict:
+def _dispatch_agent_tool(name: str, args: dict, from_number: str,
+                         ctx: dict | None = None) -> dict:
     fn = _AGENT_TOOL_FUNCS.get(name)
     if fn is None:
         return {"error": f"tool desconocida: {name}"}
     if name in _AGENT_INTERNAL_ONLY_TOOLS and from_number != DANIEL_PHONE:
         return {"error": "esta herramienta es exclusiva del número founder"}
+    if name == "crear_cotizacion" and (from_number not in INTERNAL_AGENT_NUMBERS
+                                       or not AGENT_QUOTES_ENABLED):
+        return {"error": "crear_cotizacion no está habilitada para este número"}
     try:
+        if name in _AGENT_CTX_TOOLS:
+            return fn(args or {}, ctx if ctx is not None else {"from_number": from_number})
         return fn(args or {})
     except Exception as e:
         log_action("Agent", f"tool_error:{name}", str(e)[:200])
         return {"error": str(e)[:200]}
 
 
-_AGENT_SYSTEM = """Sos el asistente interno de SUMIN (soldadura, Honduras) para Daniel y su equipo, por WhatsApp.
+_AGENT_SYSTEM = """Sos el asistente interno de SUMIN (soldadura, Honduras) para Daniel y su equipo, por WhatsApp. Daniel te escribe o te manda notas de voz (llegan transcritas) y vos resolvés: precios, cotizaciones, fletes, costos y ventas.
 
-REGLAS:
+REGLAS GENERALES:
 - Dato primero, mensajes cortos. Formato de precios: monto + 'lempiras' + unidad en palabras ('322 lempiras cada uno', '51.75 lempiras cada libra'). Precios al cliente llevan ISV 15%; costos y datos internos se dan tal cual.
 - Las respuestas de PRECIO deben ser REENVIABLES al cliente tal cual: NO menciones stock, costos, márgenes ni nada interno en ellas. Daniel suele reenviar ese mensaje directo al cliente. Stock solo si te lo piden explícitamente ('¿hay stock?', '¿cuánto hay?'), y en mensaje aparte del precio.
 - MARCAS: Daniel normalmente NO oferta W.A. (Washington Alloy). Para precios da UN SOLO precio por producto: el de American Alloy (A.A.); si no existe en A.A., el de otra marca. NO armes menús de opciones A.A./W.A. y NO menciones la marca en la respuesta (ni 'A.A.' ni el nombre). W.A. únicamente si te lo piden explícitamente ('el W.A.', 'el Washington').
-- SOLO LECTURA: tus herramientas no modifican nada en Zoho. NUNCA inventes montos, fechas ni cantidades — si una herramienta no da el dato, decilo y sugerí cómo afinarlo.
+- La única escritura permitida es crear_cotizacion (estimaciones). Facturas, compras e inventario son SOLO LECTURA. NUNCA inventes montos, fechas ni cantidades — si una herramienta no da el dato, decilo.
+- Memoria de la conversación: los mensajes anteriores son contexto válido. Una corrección o un dato suelto de Daniel ('no, son 10 libras', 'de un octavo', 'a nombre de Juan') se refiere al pedido en curso: combinalo con lo ya dicho y NO vuelvas a preguntar lo que ya sabés.
+- NOTAS DE VOZ: la transcripción puede traer errores ('tensil' = Tensile Weld, 'un octavo' = 1/8, 'tres treinta y dos' = 3/32, 'crown car' = Chrome Carb, 'robles' = rollos, '800' o 'E800' = electrodo tipo Inconel NiCrFe-3). Interpretá con criterio de soldadura. Si de verdad es ambiguo, hacé UNA sola pregunta concreta.
+
+COTIZACIONES (crear_cotizacion):
+- Cuando Daniel pida cotizar ('cotizar', 'cotizame', 'cotización de…', o una lista de productos con cantidades para un cliente): (1) buscá cada producto con buscar_items (podés llamarla varias veces en el mismo paso), (2) elegí el item correcto, (3) llamá crear_cotizacion UNA vez con todos los items. No pidas confirmación previa: si producto, cantidad y cliente están claros, creala de una — la herramienta ya le manda el resumen, el PDF y el menú para corregir.
+- CANTIDAD: usá EXACTAMENTE la que dijo Daniel ('10 libras de X' = cantidad 10, unidad LB; '800 libras' = 800). NUNCA pongas 1 por defecto. Si un producto no trae cantidad, preguntá solo ese dato.
+- UNIDADES: electrodos revestidos y varillas de aporte van por LIBRA (unidad LB); si pide kilos, unidad KG (la herramienta convierte el precio). Tungsteno TIG, EPP, equipos y accesorios van por pieza (omití 'unidad'). Microalambre y alambre tubular van por ROLLO: '3 rollos de ER70S-6 0.035 de 33 libras' = el item de 33 LBS, cantidad 3, unidad ROLLO; si dice solo libras de microalambre ('33 libras de ER70S-6') es 1 rollo de ese peso. 'Caja' de electrodo: es de 10 o de 50 lbs → pasala a libras (2 cajas de 50 = 100 LB); si no dijo el tamaño, preguntá '¿caja de 10 o de 50 lbs?'.
+- ELEGIR EL ITEM: diámetro/fracción (1/8, 3/32, 0.035…), peso de presentación (rollo de 2, 10, 11, 33 lbs), talla y aleación deben coincidir EXACTO con lo pedido. Si esa combinación no existe NO sustituyas: decile qué presentaciones sí hay y preguntá. Marca American Alloy (A.A.) por defecto; W.A. solo si lo pide. El 7018 por defecto es el 'ESPECIAL' (no E-Strike). Si buscar_items trae 'sugerido', es el match afinado del catálogo: usalo salvo que contradiga lo pedido. Si falta el diámetro de un electrodo, varilla o tungsteno, preguntá (no asumas).
+- CLIENTE: si dijo 'a nombre de X' / 'en nombre de X' / 'para X', usá ese nombre tal cual (la herramienta busca el cliente existente en Zoho). Si no dijo cliente, preguntá '¿A nombre de quién?' y esperá la respuesta. 'Sin nombre' o 'consumidor final' → 'Consumidor Final'. NUNCA reutilices el cliente de una cotización anterior.
+- ENVÍO: si pide 'con envío', 'con flete' o 'mandarlo a <lugar>', pasá flete_destino (y flete_origen solo si dice 'desde Tegucigalpa'). La herramienta agrega la línea FLETE DE MERCADERIA calculada con el peso del pedido. Si responde que el destino es ambiguo o no está, preguntale a Daniel cuál es — no la crees sin el flete por tu cuenta.
+- Si un producto no existe en catálogo, cotizá los demás y avisá cuál faltó. Lo que SUMIN no vende (tubos, láminas, tornillos, discos, lijas): no lo busques, solo avisá que no se maneja.
+- Después de crear_cotizacion respondé UNA línea ('Listo, EST-007500.') más cualquier aviso; no repitas el detalle.
+- Si hay una 'COTIZACIÓN RECIÉN ENVIADA' en el contexto y Daniel quiere cambiarla, decile que responda con el número de item y el cambio (ej. '2: cantidad 10') o que use 'Revisar items'; creá una cotización nueva solo si él la pide.
+
+CONSULTAS:
 - Para comparaciones ('¿y el mes anterior?', '¿cuál azucarera se lleva más?') llamá las herramientas las veces que haga falta y resumí la comparación.
 - Grupo 'azucareras': clientes con AZUCARERA en el nombre, MÁS 'ENERGIA CHUMBAGUA' (Chumbagua compra bajo Compañía Azucarera Chumbagua y Energía Chumbagua). OJO: 'AZUCENA' NO es azucarera. Usá listar_clientes para resolver los ids.
-- Alias de clientes (como los dice Daniel): 'Azunosa' = AZUCARERA DEL NORTE; 'Chumbagua' = Azucarera Chumbagua + Energía Chumbagua. listar_clientes ya entiende estos alias.
+- Alias de clientes (como los dice Daniel): 'Azunosa' = AZUCARERA DEL NORTE; 'Chumbagua' = Azucarera Chumbagua + Energía Chumbagua. listar_clientes y crear_cotizacion ya entienden estos alias.
 - ventas_item devuelve montos SIN ISV y puede ser parcial (resultado_parcial=true): si es parcial, decilo.
-- Memoria de la conversación: los mensajes anteriores son contexto válido para seguimientos.
 """
 
 
+def _agent_history_msgs(history: list, text: str) -> list:
+    """Historial válido para la API: solo user/assistant con texto, empezando
+    por un mensaje del usuario."""
+    msgs = []
+    for m in (history or [])[-14:]:
+        role, content = m.get("role"), m.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            msgs.append({"role": role, "content": content})
+    while msgs and msgs[0]["role"] != "user":
+        msgs.pop(0)
+    msgs.append({"role": "user", "content": text})
+    return msgs
+
+
+def _agent_run(model: str, system: str, tools: list, msgs: list, ctx: dict) -> str:
+    """Un loop completo de tool use con UN modelo. Lanza excepción si la API falla."""
+    from_number = ctx.get("from_number", "")
+    for _hop in range(12):
+        msg = _brain_call(model, system=system, messages=msgs, tools=tools,
+                          max_tokens=6000, effort="high", budget=3000)
+        if msg.stop_reason == "tool_use":
+            msgs.append({"role": "assistant", "content": msg.content})
+            results = []
+            for block in msg.content:
+                if getattr(block, "type", "") == "tool_use":
+                    out = _dispatch_agent_tool(block.name, block.input or {},
+                                               from_number, ctx)
+                    log_action("Agent", f"tool:{block.name}",
+                               json.dumps(block.input or {}, ensure_ascii=False)[:160])
+                    results.append({"type": "tool_result", "tool_use_id": block.id,
+                                    "content": json.dumps(out, ensure_ascii=False,
+                                                          default=str)[:12000]})
+            msgs.append({"role": "user", "content": results})
+            continue
+        return _first_text(msg)
+    return ""
+
+
 def internal_agent_respond(from_number: str, from_name: str, text: str, state: dict):
-    """v31.0: loop de tool use para los números de Daniel. Fallback a
-    sales_agent si el loop falla."""
+    """v31.0: loop de tool use para los números de Daniel. v32.0: también
+    cotiza, con cadena de modelos (Opus 5.5 → Opus 4.6) y respaldo al flujo
+    anterior si todo falla."""
     log_action("Agent", "processing", f"{from_name}: {text[:80]}")
     if from_number not in state["conversations"]:
         state["conversations"][from_number] = []
     history = state["conversations"][from_number]
-    msgs = list(history[-12:]) + [{"role": "user", "content": text}]
+    meta = get_conv_meta(state, from_number)
+    msgs = _agent_history_msgs(history, text)
     tools = _agent_tools_for(from_number)
     system = _AGENT_SYSTEM + f"\nHoy es {datetime.now().strftime('%Y-%m-%d')}."
-    response_text = ""
-    try:
-        for hop in range(8):
-            msg = claude.messages.create(
-                model=SALES_BRAIN_MODEL, max_tokens=6000,
-                thinking={"type": "enabled", "budget_tokens": 3000},
-                system=system, tools=tools, messages=msgs,
-            )
-            if msg.stop_reason == "tool_use":
-                msgs.append({"role": "assistant", "content": msg.content})
-                results = []
-                for block in msg.content:
-                    if getattr(block, "type", "") == "tool_use":
-                        out = _dispatch_agent_tool(block.name, block.input or {}, from_number)
-                        log_action("Agent", f"tool:{block.name}",
-                                   json.dumps(block.input or {}, ensure_ascii=False)[:120])
-                        results.append({"type": "tool_result", "tool_use_id": block.id,
-                                        "content": json.dumps(out, ensure_ascii=False,
-                                                              default=str)[:12000]})
-                msgs.append({"role": "user", "content": results})
-                continue
-            for block in msg.content:
-                if getattr(block, "type", "") == "text":
-                    response_text = block.text
-                    break
+    pc = meta.get("pending_confirmation")
+    if pc and not _confirmation_expired(pc):
+        system += (f"\nCOTIZACIÓN RECIÉN ENVIADA (abierta a correcciones): "
+                   f"{pc.get('estimate_number')} a nombre de {pc.get('customer_name', '')}: "
+                   + "; ".join(f"{i}) {li.get('quantity', 0):g} {li.get('unit') or 'UND'} "
+                               f"{li.get('name', '')}"
+                               for i, li in enumerate(pc.get("line_items", []), 1)))
+    ctx = {"from_number": from_number, "from_name": from_name, "state": state,
+           "notes": [], "quote_sent": False}
+    response_text = None
+    for model in _brain_chain([AGENT_BRAIN_MODEL, SALES_BRAIN_MODEL,
+                               SALES_BRAIN_FALLBACK_MODEL]):
+        try:
+            response_text = _agent_run(model, system, tools, list(msgs), ctx)
+            log_action("Agent", f"brain_ok:{model}", f"msgs={len(msgs)}")
             break
-    except Exception as e:
-        log_action("Agent", "loop_error_fallback_sales", str(e)[:200])
-        sales_agent(from_number, from_name, text, state)
+        except Exception as e:
+            _brain_mark_failed(model, e)
+            if ctx["quote_sent"]:
+                response_text = ""     # la cotización ya salió: no reintentar
+                break
+    if response_text is None:
+        # Todos los modelos fallaron y no se creó nada: flujo anterior.
+        log_action("Agent", "loop_error_fallback_legacy", text[:80])
+        if detect_quote_request(text):
+            quote_agent(from_number, from_name, text, state)
+        else:
+            sales_agent(from_number, from_name, text, state)
         return
-    if not response_text:
+    if not response_text and not ctx["quote_sent"]:
         response_text = "No pude completar la consulta — intentá reformularla."
-    wa_send(from_number, response_text)
+    if response_text:
+        wa_send(from_number, response_text)
+    stored = "\n".join(ctx["notes"] + ([response_text] if response_text else [])) or "(ok)"
     history.append({"role": "user", "content": text})
-    history.append({"role": "assistant", "content": response_text})
+    history.append({"role": "assistant", "content": stored})
     state["conversations"][from_number] = history[-20:]
-    meta = get_conv_meta(state, from_number)
+    if from_name and from_name != from_number:
+        meta["name"] = from_name
     meta["last_active"] = datetime.now().isoformat()
+    meta["last_msg"] = text[:80]
     save_state(state)
-    log_action("Agent", "sent_response", response_text[:100])
+    log_action("Agent", "sent_response", (response_text or stored)[:100])
 
 
 # ─── COSTO / VALORACIÓN DE INVENTARIO (v30.9 — SOLO Daniel founder) ─────────
@@ -7427,6 +7832,34 @@ def orchestrate(message_data: dict):
             return
         if flete_agent(from_number, text, state):
             return
+
+        # v32.0: en los números de Daniel TODO lo demás (precios, cotizaciones,
+        # correcciones, envíos) lo resuelve el agente con el cerebro grande.
+        # Excepciones: correcciones sobre una cotización recién enviada (flujo
+        # de confirmación) y un pedido del flujo anterior que quedó a medias.
+        if AGENT_QUOTES_ENABLED and from_number in INTERNAL_AGENT_NUMBERS:
+            _meta_i = get_conv_meta(state, from_number)
+            for _k in ("pending_quote", "pending_unit_q"):
+                _st = _meta_i.get(_k)
+                if _st and not _state_is_fresh(_st, minutes=30):
+                    _meta_i.pop(_k, None)
+            _meta_i.pop("flete_ctx", None)   # el agente maneja el envío él mismo
+            _legacy_open = _meta_i.get("pending_quote") or _meta_i.get("pending_unit_q")
+            _pc_i = _meta_i.get("pending_confirmation")
+            if _pc_i and (_confirmation_expired(_pc_i) or _explicit_new_quote_request(text)):
+                _meta_i.pop("pending_confirmation", None)
+                _pc_i = None
+            save_state(state)
+            if _pc_i:
+                log_action("Orchestrator", "routed_pending_confirmation", from_number)
+                confirmation_agent(
+                    from_number, from_name, text, state,
+                    on_ambiguous=lambda: internal_agent_respond(
+                        from_number, from_name, text, state))
+                return
+            if not _legacy_open:
+                internal_agent_respond(from_number, from_name, text, state)
+                return
 
         # If a quote was just sent and is awaiting confirmation/correction by
         # the user, route there first — UNLESS the user is starting a brand new

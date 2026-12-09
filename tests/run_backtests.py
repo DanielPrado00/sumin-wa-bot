@@ -660,11 +660,13 @@ check("números del agente: ambos de Daniel, nadie más",
       main.INTERNAL_AGENT_NUMBERS == {"50497041381", "50433340477"})
 _t_founder = {t["name"] for t in main._agent_tools_for("50497041381")}
 _t_second  = {t["name"] for t in main._agent_tools_for("50433340477")}
-check("founder tiene las 6 tools (incluye costos y ventas)",
-      _t_founder == {"buscar_items", "costo_item", "tabla_costos_proveedor",
-                     "calcular_flete_expreco", "listar_clientes", "ventas_item"})
+check("founder tiene las 7 tools (incluye costos, ventas y crear_cotizacion)",
+      _t_founder == {"buscar_items", "crear_cotizacion", "costo_item",
+                     "tabla_costos_proveedor", "calcular_flete_expreco",
+                     "listar_clientes", "ventas_item"})
 check("segundo número SIN costos/ventas (internas del founder)",
-      _t_second == {"buscar_items", "calcular_flete_expreco", "listar_clientes"})
+      _t_second == {"buscar_items", "crear_cotizacion", "calcular_flete_expreco",
+                    "listar_clientes"})
 check("dispatcher bloquea tool interna desde el segundo número",
       "exclusiva" in main._dispatch_agent_tool("costo_item", {"producto": "x"},
                                                "50433340477").get("error", ""))
@@ -913,6 +915,269 @@ check("est-ref: 'cotizacion 100 libras de 6011' NO matchea",
 check("est-trigger: 'agregale' dispara, 'cuanto vale' no",
       bool(main._EST_EDIT_TRIGGER_RE.search("agregale 20 libras"))
       and not main._EST_EDIT_TRIGGER_RE.search("cuanto vale el 6011"))
+
+
+# ─── 18. v32.0: cerebro nuevo, flete correcto y el agente cotiza ────────────
+section("18. Cerebro Opus 5.5, flete y cotización por el agente (v32.0)")
+
+from types import SimpleNamespace as _NS
+
+# -- modelos y parámetros de thinking
+check("modelos: 5.x y 4.7+ son adaptativos; 4.6 y Haiku 4.5 no",
+      [main._is_adaptive_model(m) for m in
+       ("claude-opus-5-5", "claude-fable-5-2", "claude-opus-4-7", "claude-opus-4-6",
+        "claude-sonnet-4-6", "claude-haiku-4-5-20251001")]
+      == [True, True, True, False, False, False])
+_orig_create = main.claude.messages.create
+_calls = []
+def _rec_create(**kw):
+    _calls.append(kw)
+    return _NS(stop_reason="end_turn", content=[_NS(type="text", text="hola")])
+main.claude.messages.create = _rec_create
+try:
+    main._brain_call("claude-opus-5-5", system="s", messages=[], effort="high")
+    main._brain_call("claude-opus-4-6", system="s", messages=[], budget=4000)
+    check("brain: Opus 5.5 va con thinking adaptativo + effort (nunca 'enabled')",
+          _calls[0]["thinking"] == {"type": "adaptive"}
+          and _calls[0]["output_config"] == {"effort": "high"}
+          and _calls[0]["max_tokens"] >= 8000)
+    check("brain: Opus 4.6 conserva thinking 'enabled' con budget",
+          _calls[1]["thinking"] == {"type": "enabled", "budget_tokens": 4000}
+          and "output_config" not in _calls[1])
+
+    # respaldo: el modelo nuevo falla → cae al anterior y queda en enfriamiento
+    main._MODEL_COOLDOWN.clear()
+    _seen = []
+    def _flaky(**kw):
+        _seen.append(kw["model"])
+        if kw["model"] == main.SALES_BRAIN_MODEL:
+            raise RuntimeError("404 model not found")
+        return _NS(stop_reason="end_turn", content=[_NS(type="thinking", thinking="x"),
+                                                    _NS(type="text", text="respuesta ok")])
+    main.claude.messages.create = _flaky
+    _r = main.claude_respond("sys", [], "hola")
+    check("brain: si Opus 5.5 falla, responde Opus 4.6 (sin dejar al cliente colgado)",
+          _r == "respuesta ok"
+          and _seen == [main.SALES_BRAIN_MODEL, main.SALES_BRAIN_FALLBACK_MODEL])
+    _seen.clear()
+    main.claude_respond("sys", [], "hola otra vez")
+    check("brain: el modelo que falló queda en enfriamiento (no se reintenta cada mensaje)",
+          _seen == [main.SALES_BRAIN_FALLBACK_MODEL])
+finally:
+    main.claude.messages.create = _orig_create
+    main._MODEL_COOLDOWN.clear()
+
+# -- candado de cantidades: el hueco 10 ÷ 10 = 1
+check("qty v32: texto dice 10 libras y el extractor dio 1 → YA NO pasa",
+      not main._qty_matches_explicit(1, main._explicit_qty_numbers(
+          "cotizar 10 libras de 7018 de 1/8")))
+check("qty v32: tampoco con 50, 33, 25, 11 o 2 libras",
+      not any(main._qty_matches_explicit(1, {float(n)}) for n in (50, 33, 25, 11, 2)))
+check("qty v32: 20 kg → 44.09 lb y 2 rollos → 66 lb siguen pasando",
+      main._qty_matches_explicit(44.0924, {20.0}) and main._qty_matches_explicit(66, {2.0}))
+_fx = main._fix_presentation_as_qty(
+    {"product": "electrodo 7018 1/8 10 LBS", "quantity": 1, "unit": "CAJA"},
+    "cotizar 10 libras de 7018 de 1/8")
+check("qty v32: '10 libras de 7018' leído como 1 caja de 10 → 10 LB",
+      _fx["quantity"] == 10.0 and _fx["unit"] == "LB"
+      and _fx["product"] == "electrodo 7018 1/8")
+_fx2 = main._fix_presentation_as_qty(
+    {"product": "electrodo 7018 1/8 50 LBS", "quantity": 1, "unit": "CAJA"},
+    "una caja de 50 libras de 7018 1/8")
+check("qty v32: 'una caja de 50 libras' se queda como 1 caja",
+      _fx2["quantity"] == 1 and _fx2["unit"] == "CAJA")
+_fx3 = main._fix_presentation_as_qty(
+    {"product": "E71T-GS 0.035 10 LBS", "quantity": 1, "unit": "ROLLO"},
+    "e71t-gs 0.035 10 lbs")
+check("qty v32: microalambre de 10 lbs sigue siendo 1 rollo",
+      _fx3["quantity"] == 1 and _fx3["unit"] == "ROLLO"
+      and main._implicit_one_presentation(
+          _fx3, main._explicit_qty_numbers("e71t-gs 0.035 10 lbs")))
+
+# -- item de flete y cotización creada por el agente
+_CAT = [
+    {"item_id": "f_cif", "item_name": "FLETE CIF PROVEEDOR", "unit": "", "rate": 0,
+     "can_be_sold": False, "item_type": "purchases"},
+    {"item_id": "f_merc", "item_name": "FLETE DE MERCADERIA", "unit": "UND", "rate": 100,
+     "can_be_sold": True, "item_type": "sales"},
+    {"item_id": "e7018", "item_name": "ELECTRODO 7018 DE 1/8 ESPECIAL A.A.", "unit": "LB",
+     "rate": 39.0},
+    {"item_id": "mw33", "item_name": 'MICROALAMBRE COBRIZ 0.045" ER70S-6 33 LBS.',
+     "unit": "LB", "rate": 27.88},
+    {"item_id": "tung", "item_name": "TUNGSTENO 2% TORIO 1/8", "unit": "UND", "rate": 280.0},
+    {"item_id": "sinp", "item_name": "ELECTRODO SIN PRECIO 1/8", "unit": "LB", "rate": 0},
+]
+_orig = {k: getattr(main, k) for k in ("fetch_zoho_catalog", "zoho_create_estimate",
+                                       "zoho_get_estimate_pdf", "_send_confirmation_prompt",
+                                       "save_state", "match_product_to_catalog")}
+_created = []
+def _fake_create(customer_name, phone, line_items):
+    _created.append({"customer": customer_name, "lines": [dict(li) for li in line_items]})
+    return {"estimate_id": "E1", "estimate_number": "EST-TEST", "customer_id": "C1",
+            "total": round(sum(li["quantity"] * li["rate"] for li in line_items) * 1.15, 2)}
+main.fetch_zoho_catalog = lambda: _CAT
+main.zoho_create_estimate = _fake_create
+main.zoho_get_estimate_pdf = lambda est_id: None
+main._send_confirmation_prompt = lambda *a, **k: None
+main.save_state = lambda st: None
+main.match_product_to_catalog = lambda q, cat, requested_unit="": _CAT[2]
+main._TEST_STATE.capture = []
+try:
+    check("flete: el item es 'FLETE DE MERCADERIA', no 'FLETE CIF PROVEEDOR'",
+          main._find_flete_zoho_item()["item_id"] == "f_merc")
+
+    _st = {"orders": [], "conversations": {}, "conv_meta": {}}
+    _ctx = {"from_number": "50433340477", "state": _st, "notes": [], "quote_sent": False}
+    _out = main._tool_crear_cotizacion(
+        {"cliente": "Taller Juan", "flete_destino": "Tela",
+         "items": [{"item_id": "e7018", "cantidad": 10, "unidad": "LB"},
+                   {"item_id": "mw33", "cantidad": 3, "unidad": "ROLLO"},
+                   {"item_id": "tung", "cantidad": 4}]}, _ctx)
+    _ls = _created[-1]["lines"] if _created else []
+    check("agente cotiza: 10 libras quedan como 10 LB (no 1)",
+          _out.get("ok") is True and _ls[0]["quantity"] == 10 and _ls[0]["unit"] == "LB")
+    check("agente cotiza: 3 rollos de 33 lbs → 99 LB del item (Zoho lo muestra en ROLLO)",
+          _ls[1]["quantity"] == 99 and _ls[1]["unit"] == "LB")
+    check("agente cotiza: tungsteno por pieza, cantidad 4",
+          _ls[2]["quantity"] == 4 and _ls[2]["unit"] == "UND")
+    check("agente cotiza: 'con envío a Tela' agrega la línea FLETE DE MERCADERIA",
+          _ls[-1]["item_id"] == "f_merc" and _ls[-1]["rate"] > 0
+          and _out["flete"]["peso_lbs"] == 109)
+    check("agente cotiza: cliente tal como lo dijo Daniel + cotización abierta a correcciones",
+          _created[-1]["customer"] == "Taller Juan"
+          and _st["conv_meta"]["50433340477"]["pending_confirmation"]["estimate_number"]
+          == "EST-TEST")
+    check("agente cotiza: no duplica en el mismo turno",
+          "error" in main._tool_crear_cotizacion(
+              {"cliente": "X", "items": [{"item_id": "e7018", "cantidad": 1}]}, _ctx))
+
+    _n = len(_created)
+    def _try(args):
+        return main._tool_crear_cotizacion(
+            args, {"from_number": "50433340477", "state": _st, "notes": [],
+                   "quote_sent": False})
+    check("agente cotiza: sin cliente → error (pregunta), no crea nada",
+          "error" in _try({"cliente": "", "items": [{"item_id": "e7018", "cantidad": 5}]})
+          and len(_created) == _n)
+    check("agente cotiza: item_id inventado → error, no crea nada",
+          "error" in _try({"cliente": "X", "items": [{"item_id": "nope", "cantidad": 5}]})
+          and len(_created) == _n)
+    check("agente cotiza: destino de flete desconocido → error visible, no crea nada",
+          "error" in _try({"cliente": "X", "flete_destino": "Narnia del Norte",
+                           "items": [{"item_id": "e7018", "cantidad": 5}]})
+          and len(_created) == _n)
+    check("agente cotiza: item sin precio → error, no entra a L0.00",
+          "error" in _try({"cliente": "X", "items": [{"item_id": "sinp", "cantidad": 5}]})
+          and len(_created) == _n)
+    _kg = _try({"cliente": "Azunosa", "items": [{"item_id": "e7018", "cantidad": 20,
+                                                 "unidad": "KG"}]})
+    check("agente cotiza: 20 kilos se cotizan EN KG con el precio convertido",
+          _kg.get("ok") and _created[-1]["lines"][0]["unit"] == "KG"
+          and _created[-1]["lines"][0]["quantity"] == 20
+          and abs(_created[-1]["lines"][0]["rate"] - 39.0 * 2.20462) < 0.01)
+
+    _b = main._tool_buscar_items({"query": "electrodo 7018 1/8"})
+    check("buscar_items: no ofrece items de compra y trae 'sugerido'",
+          all(i["item_id"] != "f_cif" for i in _b["items"])
+          and _b.get("sugerido", {}).get("item_id") == "e7018")
+
+    # -- loop del agente: tool_use → resultado → respuesta final
+    _script = [
+        _NS(stop_reason="tool_use", content=[
+            _NS(type="tool_use", id="t1", name="buscar_items",
+                input={"query": "electrodo 7018 1/8"})]),
+        _NS(stop_reason="tool_use", content=[
+            _NS(type="tool_use", id="t2", name="crear_cotizacion",
+                input={"cliente": "Ferretería Lempira",
+                       "items": [{"item_id": "e7018", "cantidad": 10, "unidad": "LB"}]})]),
+        _NS(stop_reason="end_turn", content=[_NS(type="text", text="Listo, EST-TEST.")]),
+    ]
+    _models_used = []
+    def _scripted(**kw):
+        _models_used.append(kw["model"])
+        return _script.pop(0)
+    main.claude.messages.create = _scripted
+    main._MODEL_COOLDOWN.clear()
+    main._TEST_STATE.capture = []
+    _st2 = {"orders": [], "conversations": {"50433340477": [
+        {"role": "assistant", "content": "viejo"}, {"role": "user", "content": ""}]},
+        "conv_meta": {}}
+    main.internal_agent_respond("50433340477", "DP",
+                                "cotizar 10 libras de 7018 de un octavo a nombre de "
+                                "Ferretería Lempira", _st2)
+    _texts = [m["text"] for m in main._TEST_STATE.capture]
+    check("agente: de 'cotizar 10 libras…' sale la cotización con 10 LB",
+          _created[-1]["customer"] == "Ferretería Lempira"
+          and _created[-1]["lines"][0]["quantity"] == 10)
+    check("agente: manda resumen de la cotización y cierra con una línea",
+          any("Cotización #EST-TEST" in t for t in _texts)
+          and _texts[-1] == "Listo, EST-TEST.")
+    check("agente: usa el modelo configurado (Opus 5.5 por defecto)",
+          set(_models_used) == {main.AGENT_BRAIN_MODEL}
+          and main.AGENT_BRAIN_MODEL == "claude-opus-5-5")
+    _h = _st2["conversations"]["50433340477"]
+    check("agente: la cotización queda anotada en la memoria de la conversación",
+          "[Cotización #EST-TEST creada para Ferretería Lempira" in _h[-1]["content"])
+    check("agente: historial saneado (empieza en 'user', sin mensajes vacíos)",
+          main._agent_history_msgs([{"role": "assistant", "content": "a"},
+                                    {"role": "user", "content": ""},
+                                    {"role": "user", "content": "b"}], "c")
+          == [{"role": "user", "content": "b"}, {"role": "user", "content": "c"}])
+finally:
+    main.claude.messages.create = _orig_create
+    for _k, _v in _orig.items():
+        setattr(main, _k, _v)
+    main._TEST_STATE.capture = None
+    main._MODEL_COOLDOWN.clear()
+
+# -- ruteo: en los números de Daniel la cotización va al agente
+_orig_r = {k: getattr(main, k) for k in ("internal_agent_respond", "quote_agent",
+                                         "load_state", "save_state", "forward_to_console",
+                                         "confirmation_agent", "fetch_zoho_catalog")}
+_routed = []
+_state_r = {"orders": [], "conversations": {}, "conv_meta": {}}
+main.internal_agent_respond = lambda f, n, t, st: _routed.append(("agent", t))
+main.quote_agent = lambda f, n, t, st: _routed.append(("quote_agent", t))
+main.confirmation_agent = lambda f, n, t, st, **k: _routed.append(("confirm", t))
+main.load_state = lambda: _state_r
+main.save_state = lambda st: None
+main.forward_to_console = lambda *a, **k: None
+main.fetch_zoho_catalog = lambda: []
+main._TEST_STATE.capture = []
+try:
+    def _send(num, body):
+        main.orchestrate({"from": num, "from_name": "DP", "type": "text",
+                          "text": {"body": body}})
+    _send("50433340477", "cotizar 10 libras de 800 de un octavo")
+    check("ruteo: 'cotizar 10 libras de 800 de 1/8' (número de Daniel) → agente",
+          _routed and _routed[-1][0] == "agent")
+    _send("50433340477", "son 10 libras, no 1")
+    check("ruteo: la corrección suelta también va al agente (con el contexto)",
+          _routed[-1] == ("agent", "son 10 libras, no 1"))
+    from datetime import datetime as _dt2, timedelta as _td2
+    _state_r["conv_meta"]["50433340477"]["pending_confirmation"] = {
+        "estimate_id": "E", "estimate_number": "EST-1", "customer_id": "C",
+        "line_items": [], "total": 0,
+        "expires_at": (_dt2.now() + _td2(minutes=20)).isoformat(),
+        "awaiting_field_for_item": None}
+    _send("50433340477", "el 1 eran 20 libras")
+    check("ruteo: con cotización recién enviada, la corrección va al flujo de confirmación",
+          _routed[-1][0] == "confirm")
+    _send("50433340477", "cotización de 5 libras de 6011 a nombre de Pedro")
+    check("ruteo: 'cotización de…' abre una nueva con el agente",
+          _routed[-1][0] == "agent"
+          and "pending_confirmation" not in _state_r["conv_meta"]["50433340477"])
+    _state_r["conv_meta"]["50433340477"]["pending_quote"] = {
+        "items": [{"name": "x"}],
+        "asked_at": (_dt2.now() - _td2(hours=3)).isoformat()}
+    _send("50433340477", "precio del 7018 de 1/8")
+    check("ruteo: un pedido viejo a medias (3 h) ya no secuestra el mensaje",
+          _routed[-1][0] == "agent"
+          and "pending_quote" not in _state_r["conv_meta"]["50433340477"])
+finally:
+    for _k, _v in _orig_r.items():
+        setattr(main, _k, _v)
+    main._TEST_STATE.capture = None
 
 
 # ─── Resumen final ─────────────────────────────────────────────────────────
