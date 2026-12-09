@@ -1180,6 +1180,87 @@ finally:
     main._TEST_STATE.capture = None
 
 
+# ─── 19. Vendedor asignado según el número (v32.1) ──────────────────────────
+section("19. Vendedor de la cotización por número (v32.1)")
+
+check("vendedor: los dos números de Daniel → ING. DANIEL PRADO",
+      main._salesperson_for("50497041381") == main._salesperson_for("+504 3334-0477")
+      == ("5751229000000603024", "ING. DANIEL PRADO"))
+check("vendedor: 3174-2019 → EVA PINZON",
+      main._salesperson_for("50431742019") == ("5751229000001734698", "EVA PINZON"))
+check("vendedor: tablets y clientes → sin vendedor asignado",
+      main._salesperson_for("50431742116") is None
+      and main._salesperson_for("50499990000") is None)
+
+_o19 = {k: getattr(main, k) for k in ("get_zoho_access_token", "zoho_get_or_create_customer",
+                                      "_template_id_for_customer")}
+_o19_post, _o19_put = main.httpx.post, main.httpx.put
+_sent = []
+class _Resp:
+    def __init__(self, code, body): self.status_code, self._b, self.text = code, body, json.dumps(body)
+    def json(self): return self._b
+def _post_ok(url, **kw):
+    _sent.append(kw["json"])
+    return _Resp(201, {"estimate": {"estimate_number": "EST-X", "estimate_id": "1",
+                                    "salesperson_id": kw["json"].get("salesperson_id", ""),
+                                    "salesperson_name": "x"}})
+main.get_zoho_access_token = lambda: "tok"
+main.zoho_get_or_create_customer = lambda name, phone: "CUST1"
+main._template_id_for_customer = lambda cid: ""
+main.httpx.post = _post_ok
+_li = [{"item_id": "i1", "name": "ELECTRODO 6011 DE 1/8 A.A.", "quantity": 10,
+        "rate": 45.0, "unit": "LB"}]
+try:
+    main.zoho_create_estimate("Cliente", "50433340477", _li)
+    check("vendedor: la estimación de Daniel lleva su salesperson_id (y NO el nombre)",
+          _sent[-1].get("salesperson_id") == "5751229000000603024"
+          and "salesperson_name" not in _sent[-1])
+    main.zoho_create_estimate("Cliente", "50431742019", _li)
+    check("vendedor: la estimación de Eva lleva el salesperson_id de EVA PINZON",
+          _sent[-1].get("salesperson_id") == "5751229000001734698")
+    main.zoho_create_estimate("Cliente", "50431742116", _li)
+    check("vendedor: tablet de mostrador → no se manda vendedor",
+          "salesperson_id" not in _sent[-1])
+
+    _sent.clear()
+    def _post_reject(url, **kw):
+        _sent.append(dict(kw["json"]))
+        if "salesperson_id" in kw["json"]:
+            return _Resp(400, {"message": "Invalid value passed for salesperson_id"})
+        return _Resp(201, {"estimate": {"estimate_number": "EST-Y", "estimate_id": "2"}})
+    main.httpx.post = _post_reject
+    _e = main.zoho_create_estimate("Cliente", "50497041381", _li)
+    check("vendedor: si Zoho rechaza el id, la cotización igual se crea (sin vendedor)",
+          _e and _e.get("estimate_number") == "EST-Y" and len(_sent) == 2
+          and "salesperson_id" not in _sent[1])
+
+    # Zoho acepta la estimación pero IGNORA el id → se corrige por nombre exacto
+    _fix = []
+    main.httpx.post = lambda url, **kw: _Resp(201, {"estimate": {
+        "estimate_number": "EST-Z", "estimate_id": "3", "salesperson_id": ""}})
+    main.httpx.put = lambda url, **kw: (_fix.append(kw["json"]), _Resp(200, {"estimate": {
+        "estimate_number": "EST-Z", "estimate_id": "3",
+        "salesperson_id": "5751229000000603024",
+        "salesperson_name": "ING. DANIEL PRADO"}}))[1]
+    _e3 = main.zoho_create_estimate("Cliente", "50433340477", _li)
+    check("vendedor: si Zoho ignora el id, se asigna por el nombre exacto existente",
+          len(_fix) == 1 and _fix[0].get("salesperson_name") == "ING. DANIEL PRADO"
+          and _e3.get("salesperson_name") == "ING. DANIEL PRADO")
+
+    _puts = []
+    main.httpx.put = lambda url, **kw: (_puts.append(kw["json"]),
+                                        _Resp(200, {"estimate": {"estimate_number": "EST-X"}}))[1]
+    main.zoho_update_estimate("1", "CUST1", _li, salesperson_id="5751229000001734698")
+    main.zoho_update_estimate("1", "CUST1", _li)
+    check("vendedor: la corrección conserva el vendedor; sin dato no lo toca",
+          _puts[0].get("salesperson_id") == "5751229000001734698"
+          and "salesperson_id" not in _puts[1])
+finally:
+    for _k, _v in _o19.items():
+        setattr(main, _k, _v)
+    main.httpx.post, main.httpx.put = _o19_post, _o19_put
+
+
 # ─── Resumen final ─────────────────────────────────────────────────────────
 print()
 total = len(results)

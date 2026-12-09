@@ -110,6 +110,23 @@ TRUSTED_NUMBERS: set[str] = {
 }
 
 
+# v32.1: vendedor de la cotización según el número que la pide. Se manda el
+# salesperson_id de un vendedor que YA existe en Zoho (nunca el nombre: mandar
+# salesperson_name crearía un vendedor nuevo si no coincide exacto).
+ZOHO_SALESPERSON_DANIEL = ("5751229000000603024", "ING. DANIEL PRADO")
+ZOHO_SALESPERSON_EVA = ("5751229000001734698", "EVA PINZON")
+SALESPERSON_BY_PHONE: dict[str, tuple[str, str]] = {
+    "50497041381": ZOHO_SALESPERSON_DANIEL,
+    "50433340477": ZOHO_SALESPERSON_DANIEL,
+    "50431742019": ZOHO_SALESPERSON_EVA,
+}
+
+
+def _salesperson_for(phone: str) -> tuple[str, str] | None:
+    """(salesperson_id, nombre) del vendedor asignado a ese número, o None."""
+    return SALESPERSON_BY_PHONE.get(re.sub(r"\D", "", phone or ""))
+
+
 def is_trusted_number(phone: str) -> bool:
     """True if `phone` belongs to an internal SUMIN user (skip approval gate)."""
     digits = re.sub(r"\D", "", phone or "")
@@ -3510,7 +3527,14 @@ def _push_corrections_to_zoho_and_resend(
 ) -> None:
     """Common tail for after one or more corrections were applied to pc['line_items']:
     push to Zoho, refresh expiry, resend PDF, resend confirmation prompt."""
-    upd = zoho_update_estimate(pc["estimate_id"], pc["customer_id"], pc["line_items"])
+    # v32.1: vendedor — el que ya traía la estimación (si se cargó por número)
+    # o, si la creó el bot, el del número que la pidió.
+    if "salesperson_id" in pc:
+        _sp_id = pc.get("salesperson_id") or ""
+    else:
+        _sp_id = (_salesperson_for(from_number) or ("", ""))[0]
+    upd = zoho_update_estimate(pc["estimate_id"], pc["customer_id"], pc["line_items"],
+                               salesperson_id=_sp_id)
     if not upd:
         wa_send(from_number,
                 f"No pude actualizar la cotización automáticamente. Por favor llame a "
@@ -4809,6 +4833,9 @@ def zoho_create_estimate(customer_name: str, customer_phone: str, line_items: li
     }
     if template_id:
         payload["template_id"] = template_id
+    _sp = _salesperson_for(customer_phone)
+    if _sp:
+        payload["salesperson_id"] = _sp[0]
     try:
         r = httpx.post(
             "https://www.zohoapis.com/books/v3/estimates",
@@ -4817,6 +4844,21 @@ def zoho_create_estimate(customer_name: str, customer_phone: str, line_items: li
             json=payload,
             timeout=15,
         )
+        # v32.1: si Zoho rechazara el vendedor (id borrado/inactivo), la
+        # cotización sale igual, sin vendedor, y queda en el log.
+        if (r.status_code == 400 and "salesperson_id" in payload
+                and "salesperson" in r.text.lower()):
+            log_action("ZohoAPI", "estimate_retry_no_salesperson",
+                       f"{_sp[1]} id={_sp[0]} body={r.text[:160]}")
+            payload.pop("salesperson_id", None)
+            _sp = None
+            r = httpx.post(
+                "https://www.zohoapis.com/books/v3/estimates",
+                params={"organization_id": ZOHO_ORG_ID},
+                headers={"Authorization": f"Zoho-oauthtoken {token}", "Content-Type": "application/json"},
+                json=payload,
+                timeout=15,
+            )
         # Retry without template_id if Zoho rejected it — protects against
         # template-config issues (bad ID, deleted template) breaking the sale.
         if r.status_code == 400 and template_id and "template" in r.text.lower():
@@ -4832,9 +4874,30 @@ def zoho_create_estimate(customer_name: str, customer_phone: str, line_items: li
             )
         if r.status_code in (200, 201):
             est = r.json().get("estimate", {})
+            # v32.1: verificar que Zoho aplicó el vendedor. Si ignoró el id,
+            # reintentar con el NOMBRE EXACTO del vendedor existente (Zoho lo
+            # resuelve por nombre; al ser idéntico no crea uno nuevo).
+            if _sp and est.get("estimate_id") and est.get("salesperson_id") != _sp[0]:
+                try:
+                    r2 = httpx.put(
+                        f"https://www.zohoapis.com/books/v3/estimates/{est['estimate_id']}",
+                        params={"organization_id": ZOHO_ORG_ID},
+                        headers={"Authorization": f"Zoho-oauthtoken {token}",
+                                 "Content-Type": "application/json"},
+                        json={"customer_id": customer_id, "line_items": formatted,
+                              "salesperson_name": _sp[1]},
+                        timeout=15,
+                    )
+                    if r2.status_code == 200:
+                        est = r2.json().get("estimate", {}) or est
+                    log_action("ZohoAPI", "salesperson_by_name",
+                               f"status={r2.status_code} → {est.get('salesperson_name') or '—'}")
+                except Exception as e2:
+                    log_action("ZohoAPI", "salesperson_by_name_error", str(e2)[:120])
             tpl_label = "PROFORMA" if template_id == ZOHO_TEMPLATE_PROFORMA else ("COTI" if template_id else "default")
             log_action("ZohoAPI", "estimate_created",
-                       f"#{est.get('estimate_number')} for {customer_name} (cust_id={customer_id}) tpl={tpl_label}")
+                       f"#{est.get('estimate_number')} for {customer_name} (cust_id={customer_id}) "
+                       f"tpl={tpl_label} vendedor={est.get('salesperson_name') or '—'}")
             return est
         log_action("ZohoAPI", "estimate_error", f"status={r.status_code} body={r.text[:300]}")
     except Exception as e:
@@ -4842,7 +4905,8 @@ def zoho_create_estimate(customer_name: str, customer_phone: str, line_items: li
     return None
 
 
-def zoho_update_estimate(estimate_id: str, customer_id: str, line_items: list[dict]) -> dict | None:
+def zoho_update_estimate(estimate_id: str, customer_id: str, line_items: list[dict],
+                         salesperson_id: str = "") -> dict | None:
     """Update an existing Zoho estimate's line_items. Returns the updated estimate
     on success, None on failure. Used by the post-quote confirmation flow when a
     trusted user corrects the items before final delivery."""
@@ -4866,6 +4930,8 @@ def zoho_update_estimate(estimate_id: str, customer_id: str, line_items: list[di
         "customer_id": customer_id,
         "line_items":  formatted,
     }
+    if salesperson_id:       # v32.1: la corrección no debe perder el vendedor
+        payload["salesperson_id"] = salesperson_id
     try:
         r = httpx.put(
             f"https://www.zohoapis.com/books/v3/estimates/{estimate_id}",
@@ -5408,6 +5474,8 @@ def _try_estimate_edit_by_number(from_number: str, from_name: str, text: str,
         "expires_at": (datetime.now()
                        + timedelta(minutes=CONFIRMATION_TTL_MIN)).isoformat(),
         "awaiting_field_for_item": None,
+        # v32.1: no reasignar una estimación ajena al editarla
+        "salesperson_id": est.get("salesperson_id", "") or "",
     }
     save_state(state)
     log_action("QuoteAgent", "loaded_estimate_for_edit",
