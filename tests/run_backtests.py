@@ -1302,6 +1302,39 @@ check("inox: la regla está en el prompt del agente y en el de clientes",
       "SIN L" in main._AGENT_SYSTEM and "(SIN L)" in main.SUMIN_SYSTEM)
 
 
+# ─── 21. Memoria: cachés livianos y con tope (v32.3) ────────────────────────
+section("21. Cachés de documentos livianos y acotados (v32.3)")
+
+_raw_bill = {**{f"campo_{i}": "x" * 40 for i in range(120)},
+             "date": "2026-05-12", "vendor_name": "HANKOOK", "vendor_id": "V1",
+             "currency_code": "USD", "exchange_rate": 26.5, "sub_total": 1000.0,
+             "bill_number": "HWT250512SU-1",
+             "landed_costs": [{"amount": 85.0, "name": "aduana"}],
+             "billing_address": {"a": "b" * 200},
+             "line_items": [{**{f"li_{i}": "y" * 30 for i in range(50)},
+                             "item_id": "I1", "name": "MICROALAMBRE", "unit": "LB",
+                             "quantity": 100.0, "rate": 14.34, "item_total": 1434.0}]}
+_slim = main._slim_zoho_doc(_raw_bill, "bill_test")
+check("caché: el documento liviano conserva lo que usa el costo liquidado",
+      _slim["exchange_rate"] == 26.5 and _slim["sub_total"] == 1000.0
+      and _slim["landed_costs"] == [{"amount": 85.0, "name": "aduana"}]
+      and _slim["line_items"] == [{"item_id": "I1", "name": "MICROALAMBRE", "unit": "LB",
+                                   "quantity": 100.0, "rate": 14.34, "item_total": 1434.0}])
+check("caché: el liquidado da lo mismo con el documento liviano que con el completo",
+      main._bill_landed_unit(_slim, _slim["line_items"][0])
+      == main._bill_landed_unit(_raw_bill, _raw_bill["line_items"][0]))
+check("caché: el documento liviano pesa menos del 5% del original",
+      len(json.dumps(_slim)) < 0.05 * len(json.dumps(_raw_bill)))
+_store = {}
+for _i in range(50):
+    main._cache_put(_store, _i, {"n": _i}, 10)
+check("caché: tope respetado, salen los más viejos",
+      len(_store) == 10 and list(_store)[0] == 40 and list(_store)[-1] == 49)
+check("caché: documento vacío o inválido → {}",
+      main._slim_zoho_doc({}) == {} and main._slim_zoho_doc(None) == {})
+check("memoria: _rss_mb devuelve un número razonable", 10 < main._rss_mb() < 4000)
+
+
 # ─── Resumen final ─────────────────────────────────────────────────────────
 print()
 total = len(results)

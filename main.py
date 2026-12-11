@@ -4782,6 +4782,63 @@ def _template_id_for_customer(customer_id: str | None) -> str | None:
 # la línea sale en la unidad ROLLO del propio item (unit_conversions de
 # Zoho), con tarifa por rollo — igual que la conversión de unidad del UI de
 # Books. Solo microalambres; electrodos por libra quedan igual.
+# v32.3 (11-dic): el servicio se reinició por pasarse del límite de memoria de
+# Render. Los cachés de facturas de venta, facturas de proveedor y órdenes de
+# compra guardaban el JSON COMPLETO de cada documento (~90 KB en memoria cada
+# uno) y nunca se vaciaban: cada consulta de ventas o costos sumaba hasta 120-
+# 200 documentos. Ahora se guarda solo lo que el código usa (~1-2 KB) y cada
+# caché tiene tope: al llenarse sale el más viejo.
+_DOC_KEEP_KEYS = (
+    "date", "status", "currency_code", "exchange_rate", "sub_total", "total",
+    "vendor_id", "vendor_name", "customer_id", "customer_name",
+    "bill_id", "bill_number", "invoice_id", "invoice_number",
+    "purchaseorder_id", "purchaseorder_number",
+)
+_DOC_LINE_KEEP_KEYS = ("item_id", "name", "unit", "quantity", "rate", "item_total")
+_DOC_EXTRA_KEY_RE = re.compile(r"landed|charge|expense", re.IGNORECASE)
+_RAW_KEYS_LOGGED: set = set()
+
+
+def _slim_zoho_doc(det: dict, kind: str = "") -> dict:
+    """Versión liviana de un documento de Zoho (factura, bill, OC) para caché."""
+    if not isinstance(det, dict) or not det:
+        return {}
+    # Una sola vez por tipo: dejar en el log las llaves reales del documento
+    # (sirve para afinar el costo liquidado sin tener que guardar todo).
+    if kind and kind not in _RAW_KEYS_LOGGED:
+        _RAW_KEYS_LOGGED.add(kind)
+        keys = ",".join(sorted(det.keys()))
+        for i in range(0, min(len(keys), 760), 190):
+            log_action("ZohoAPI", f"{kind}_raw_keys", keys[i:i + 190])
+    out = {k: det[k] for k in _DOC_KEEP_KEYS if k in det}
+    for k, v in det.items():
+        if k not in out and _DOC_EXTRA_KEY_RE.search(k):
+            if isinstance(v, list):
+                out[k] = v[:40]
+            elif isinstance(v, (int, float, str)):
+                out[k] = v
+    out["line_items"] = [{k: li[k] for k in _DOC_LINE_KEEP_KEYS if k in li}
+                         for li in (det.get("line_items") or []) if isinstance(li, dict)]
+    return out
+
+
+def _cache_put(store: dict, key, value, max_n: int) -> None:
+    """Guarda en un dict usado como caché con tope: saca los más viejos."""
+    store.pop(key, None)
+    store[key] = value
+    while len(store) > max_n:
+        store.pop(next(iter(store)))
+
+
+def _rss_mb() -> float:
+    """Memoria residente del proceso en MB (Linux); 0 si no se puede leer."""
+    try:
+        with open("/proc/self/statm") as f:
+            return round(int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 1e6, 1)
+    except Exception:
+        return 0.0
+
+
 _UOM_CACHE: dict = {}
 _ROLLIFY_NAME_RE = re.compile(r"MICROALAMBRE", re.IGNORECASE)
 _NAME_LBS_RE = re.compile(r"(\d+(?:\.\d+)?)\s*LBS?\b", re.IGNORECASE)
@@ -4806,7 +4863,7 @@ def _item_unit_conversions(item_id: str) -> list:
                 out = r.json().get("item", {}).get("unit_conversions", []) or []
         except Exception as e:
             log_action("ZohoAPI", "uom_error", str(e)[:120])
-    _UOM_CACHE[item_id] = {"list": out, "expires": time.time() + 86400}
+    _cache_put(_UOM_CACHE, item_id, {"list": out, "expires": time.time() + 86400}, 600)
     return out
 
 
@@ -6801,10 +6858,10 @@ def _tool_ventas_item(args: dict) -> dict:
                 rd = httpx.get(f"https://www.zohoapis.com/books/v3/invoices/{iid}",
                                params={"organization_id": ZOHO_ORG_ID},
                                headers=headers, timeout=10)
-                det = rd.json().get("invoice", {}) if rd.status_code == 200 else {}
+                det = _slim_zoho_doc(rd.json().get("invoice", {}), "invoice") if rd.status_code == 200 else {}
             except Exception:
                 det = {}
-            _INV_CACHE["details"][iid] = det
+            _cache_put(_INV_CACHE["details"], iid, det, 1500)
         hit = False
         for li in det.get("line_items", []):
             if li.get("item_id") in targets:
@@ -7353,7 +7410,12 @@ def _item_purchase_history(item_id: str, max_entries: int = 3,
             return _item_purchase_history(item_id, max_entries, max_bills)
         bills.sort(key=lambda b: b.get("date", ""), reverse=True)
         cached = {"bills": bills, "expires": now + 1800}
+        cached["bills"] = [{k: b.get(k) for k in ("bill_id", "date", "vendor_id",
+                                                    "vendor_name", "bill_number")}
+                           for b in cached.get("bills", [])]
         _BILL_CACHE[cache_key] = cached
+        for _old in [k for k in _BILL_CACHE if k.startswith("list::")][:-12]:
+            _BILL_CACHE.pop(_old, None)
     out = []
     for b in cached["bills"][:max_bills]:
         bid = b.get("bill_id", "")
@@ -7363,10 +7425,10 @@ def _item_purchase_history(item_id: str, max_entries: int = 3,
                 rd = httpx.get(f"https://www.zohoapis.com/books/v3/bills/{bid}",
                                params={"organization_id": ZOHO_ORG_ID},
                                headers=headers, timeout=10)
-                det = rd.json().get("bill", {}) if rd.status_code == 200 else {}
+                det = _slim_zoho_doc(rd.json().get("bill", {}), "bill") if rd.status_code == 200 else {}
             except Exception:
                 det = {}
-            _BILL_CACHE["details"][bid] = det
+            _cache_put(_BILL_CACHE["details"], bid, det, 800)
         for li in det.get("line_items", []):
             if li.get("item_id") == item_id:
                 if not _BILL_KEYS_LOGGED["done"]:
@@ -7436,7 +7498,10 @@ def _item_po_history(item_id: str, max_entries: int = 3,
             log_action("ZohoAPI", "po_list_error", str(e))
             pos = []
         pos.sort(key=lambda p: p.get("date", ""), reverse=True)
-        _PO_CACHE["list"] = pos
+        _PO_CACHE["list"] = [{k: p.get(k) for k in ("purchaseorder_id", "date", "vendor_id",
+                                                     "vendor_name", "status",
+                                                     "purchaseorder_number")}
+                             for p in pos]
         _PO_CACHE["expires"] = now + 1800
     out = []
     for p in _PO_CACHE["list"][:max_pos]:
@@ -7447,10 +7512,10 @@ def _item_po_history(item_id: str, max_entries: int = 3,
                 rd = httpx.get(f"https://www.zohoapis.com/books/v3/purchaseorders/{pid}",
                                params={"organization_id": ZOHO_ORG_ID},
                                headers=headers, timeout=10)
-                det = rd.json().get("purchaseorder", {}) if rd.status_code == 200 else {}
+                det = _slim_zoho_doc(rd.json().get("purchaseorder", {}), "purchaseorder") if rd.status_code == 200 else {}
             except Exception:
                 det = {}
-            _PO_CACHE["details"][pid] = det
+            _cache_put(_PO_CACHE["details"], pid, det, 500)
         for li in det.get("line_items", []):
             if li.get("item_id") == item_id:
                 out.append({
@@ -7554,7 +7619,12 @@ def _vendor_cost_table(vendor_id: str, filter_tokens: set,
             bills = []
         bills.sort(key=lambda b: b.get("date", ""), reverse=True)
         cached = {"bills": bills, "expires": now + 1800}
+        cached["bills"] = [{k: b.get(k) for k in ("bill_id", "date", "vendor_id",
+                                                    "vendor_name", "bill_number")}
+                           for b in cached.get("bills", [])]
         _BILL_CACHE[cache_key] = cached
+        for _old in [k for k in _BILL_CACHE if k.startswith("list::")][:-12]:
+            _BILL_CACHE.pop(_old, None)
     rows_by_item: dict = {}
     for b in cached["bills"][:20]:
         bid = b.get("bill_id", "")
@@ -7564,10 +7634,10 @@ def _vendor_cost_table(vendor_id: str, filter_tokens: set,
                 rd = httpx.get(f"https://www.zohoapis.com/books/v3/bills/{bid}",
                                params={"organization_id": ZOHO_ORG_ID},
                                headers=headers, timeout=10)
-                det = rd.json().get("bill", {}) if rd.status_code == 200 else {}
+                det = _slim_zoho_doc(rd.json().get("bill", {}), "bill") if rd.status_code == 200 else {}
             except Exception:
                 det = {}
-            _BILL_CACHE["details"][bid] = det
+            _cache_put(_BILL_CACHE["details"], bid, det, 800)
         cur = {"USD": "USD", "HNL": "L", "": "L"}.get(
             det.get("currency_code", ""), det.get("currency_code", ""))
         for li in det.get("line_items", []):
@@ -7834,7 +7904,8 @@ def orchestrate(message_data: dict):
     from_name   = message_data.get("from_name", from_number)
     msg_type    = message_data.get("type", "text")
 
-    log_action("Orchestrator", "received", f"from={from_name} type={msg_type}")
+    log_action("Orchestrator", "received",
+               f"from={from_name} type={msg_type} rss={_rss_mb()}MB")
 
     # Mirror inbound to the console bandeja (fire-and-forget, never blocks bot).
     if msg_type == "text":
@@ -8359,7 +8430,10 @@ async def zoho_callback(request: Request):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "timestamp": datetime.now().isoformat()}
+    return {"status": "ok", "timestamp": datetime.now().isoformat(),
+            "rss_mb": _rss_mb(),
+            "cache_docs": (len(_INV_CACHE["details"]) + len(_BILL_CACHE["details"])
+                           + len(_PO_CACHE["details"]))}
 
 
 # ─── DEBUG TEST ENDPOINT (v28) ───────────────────────────────────────────────
