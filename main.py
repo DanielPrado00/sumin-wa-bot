@@ -2,10 +2,70 @@
 Standalone bot for welding supplies and personal protection equipment (EPP)
 """
 import os, json, re, httpx, base64, time, html as html_lib
+import threading, gc, ctypes
 from datetime import datetime
 from fastapi import FastAPI, Request, Response, BackgroundTasks
 from fastapi.responses import PlainTextResponse
 import anthropic
+
+# ─── MEMORIA (v32.4) ─────────────────────────────────────────────────────────
+# El 11-dic Render reinició el servicio por pasar de 512 MB y v32.3 (cachés con
+# tope) no bastó: la memoria subía ~5-70 MB por mensaje y nunca bajaba. Causa:
+# cada httpx.get/post creaba un cliente nuevo (contexto TLS + certificados) en
+# hilos distintos, y glibc reparte esa memoria en una "arena" por hilo que no
+# devuelve al sistema. Tres medidas: (1) máximo 2 arenas, (2) UN cliente HTTP
+# compartido, (3) gc + malloc_trim al terminar cada mensaje.
+try:
+    _LIBC = ctypes.CDLL("libc.so.6")
+    _LIBC.mallopt(-8, 2)            # M_ARENA_MAX = 2 (antes de crear hilos)
+except Exception:
+    _LIBC = None
+
+
+def _release_memory() -> None:
+    """Devuelve al sistema la memoria que quedó libre tras procesar un mensaje."""
+    try:
+        gc.collect()
+        if _LIBC is not None:
+            _LIBC.malloc_trim(0)
+    except Exception:
+        pass
+
+
+_httpx_real = httpx
+_HTTP_CLIENT = _httpx_real.Client(
+    timeout=_httpx_real.Timeout(5.0),
+    limits=_httpx_real.Limits(max_connections=40, max_keepalive_connections=10,
+                              keepalive_expiry=20.0),
+)
+
+
+class _SharedHttpx:
+    """Se usa igual que el módulo httpx (httpx.get/post/put/delete), pero todas
+    las llamadas salen por _HTTP_CLIENT. Lo demás (excepciones, Timeout, etc.)
+    se delega al módulo real. Los tests pueden seguir parchando main.httpx.post."""
+
+    def __getattr__(self, name):
+        return getattr(_httpx_real, name)
+
+    @staticmethod
+    def get(url, **kw):
+        return _HTTP_CLIENT.get(url, **kw)
+
+    @staticmethod
+    def post(url, **kw):
+        return _HTTP_CLIENT.post(url, **kw)
+
+    @staticmethod
+    def put(url, **kw):
+        return _HTTP_CLIENT.put(url, **kw)
+
+    @staticmethod
+    def delete(url, **kw):
+        return _HTTP_CLIENT.delete(url, **kw)
+
+
+httpx = _SharedHttpx()
 
 app = FastAPI()
 
@@ -865,6 +925,21 @@ Solo aplica si el cliente confirmó que su antorcha es Panasonic o P80:
   • Grosor 1/4"  – 1/2"   (6–12 mm)  → boquilla P80-60A
   • Grosor 1/2"  – 3/4"   (12–20 mm) → boquilla P80-80A
 
+━━━ REGLA DE ORO — NO REVELAR EL MODELO DE ANTORCHA (plasma y MIG) ━━━
+Identificar la antorcha del cliente es el servicio que da SUMIN: si le decimos el
+modelo, lo busca por su cuenta en Amazon. Por eso:
+  • Para identificar, PEDIR: en plasma, foto de la antorcha (los dos lados) y de
+    los consumibles que usa, o la marca y modelo de la MÁQUINA; en MIG, foto del
+    difusor (la pieza dorada donde enrosca la punta de cobre).
+  • NUNCA preguntes ofreciendo modelos ("¿es P80?", "¿es PT-31 o IPT-40?",
+    "¿Binzel 24?"). Preguntá abierto: "¿qué máquina tiene?" / "¿me manda foto?".
+  • Al responder y cotizar, NO escribas el modelo ni el estilo de antorcha que
+    identificamos (P80, PT-31, IPT-40, AG-60, S45, 15AK, 24KD, 36KD, Tweco #2/#4…)
+    ni números de parte. Decí "la boquilla para su antorcha", "el electrodo para
+    su antorcha", con la medida (1.3 mm / 60 amperios) y el precio.
+  • ÚNICA excepción: si el CLIENTE ya escribió el modelo ("ocupo boquillas P80"),
+    podés usar esa misma palabra que él usó; no agregues otras.
+
 ━━━ PLASMA — Otras antorchas (Hypertherm 1000s, Lincoln Tomahawk, Hugong, Texas, Miller) ━━━
 NO TENEMOS TABLA DE EQUIVALENCIAS. Pedirle al cliente:
   "¿Me puede pasar el número de parte impreso en la boquilla actual, o foto de la
@@ -1208,6 +1283,7 @@ _MODULE_TRIGGERS: dict[str, tuple[str, ...]] = {
         "boquilla", "boquillas", "tip", "tips", "chiflo", "chiflos", "punta",
         "1-101", "1101", "gpn", "gpn-", "tobera", "toberas",
         "8-6230", "9-8210", "9-8215",  # plasma parts
+        "plasma", "consumible", "consumibles",  # v32.4: regla de no revelar el modelo
     ),
     "mig_difusor": (
         "difusor", "difusores", "capuchón", "capuchon",
@@ -1534,16 +1610,89 @@ def send_product_photos(to: str, product_key: str) -> bool:
     return sent > 0
 
 # ─── HELPERS ─────────────────────────────────────────────────────────────────
-def load_state():
+# v32.4: varios mensajes se procesan en hilos distintos y cada uno cargaba TODO
+# el estado al empezar y lo reescribía entero al terminar: el último en guardar
+# borraba lo que otro había escrito en medio (así se perdió el 11-dic un
+# intercambio completo del chat de Daniel). Ahora save_state relee el archivo y
+# aplica SOLO lo que este hilo cambió desde su load_state.
+_STATE_LOCK = threading.RLock()
+_STATE_TLS = threading.local()
+_STATE_SECTIONS = ("conversations", "conv_meta")
+
+
+def _state_dump(v) -> str:
+    return json.dumps(v, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _state_fingerprint(state: dict) -> dict:
+    fp = {sec: {k: _state_dump(v) for k, v in (state.get(sec) or {}).items()}
+          for sec in _STATE_SECTIONS}
+    fp["_rest"] = {k: _state_dump(v) for k, v in state.items()
+                   if k not in _STATE_SECTIONS}
+    return fp
+
+
+def _merge_state(disk: dict, state: dict, fp: dict) -> dict:
+    """Aplica sobre `disk` solo las claves que cambiaron en `state` respecto a `fp`."""
+    for sec in _STATE_SECTIONS:
+        cur = state.get(sec) or {}
+        old = fp.get(sec) or {}
+        dsec = disk.get(sec)
+        if not isinstance(dsec, dict):
+            dsec = disk[sec] = {}
+        for k, v in cur.items():
+            if old.get(k) != _state_dump(v):
+                dsec[k] = v
+        for k in old:
+            if k not in cur:
+                dsec.pop(k, None)
+    rest = fp.get("_rest") or {}
+    for k, v in state.items():
+        if k not in _STATE_SECTIONS and rest.get(k) != _state_dump(v):
+            disk[k] = v
+    return disk
+
+
+def _read_state_file():
     try:
         with open(STATE_FILE) as f:
             return json.load(f)
-    except:
-        return {"orders": [], "conversations": {}, "conv_meta": {}}
+    except Exception:
+        return None
+
+
+def load_state():
+    with _STATE_LOCK:
+        state = _read_state_file()
+    if not isinstance(state, dict):
+        state = {"orders": [], "conversations": {}, "conv_meta": {}}
+    try:
+        _STATE_TLS.base = (id(state), _state_fingerprint(state))
+    except Exception:
+        _STATE_TLS.base = None
+    return state
 
 def save_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2, ensure_ascii=False)
+    with _STATE_LOCK:
+        base = getattr(_STATE_TLS, "base", None)
+        mine = bool(base) and base[0] == id(state)
+        out = state
+        if mine:
+            try:
+                disk = _read_state_file()
+                if isinstance(disk, dict):
+                    out = _merge_state(disk, state, base[1])
+            except Exception:
+                out = state
+        tmp = f"{STATE_FILE}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(out, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, STATE_FILE)
+        if mine:
+            try:
+                _STATE_TLS.base = (id(state), _state_fingerprint(state))
+            except Exception:
+                _STATE_TLS.base = None
 
 def log_action(agent: str, action: str, detail: str):
     # Print to stdout so Render dashboard live-tail surfaces application events
@@ -1820,6 +1969,15 @@ def _clean_transcript(text: str) -> str:
     out = re.sub(r"\bcrown\s+car[br]?\b", "Chrome Carb", out, flags=re.IGNORECASE)
     out = re.sub(r"\b(chrome\s*car[br]\w*)\s+(5)(32)\b", r"\1 5/32", out,
                  flags=re.IGNORECASE)
+    # v32.4 — errores reales 9–11 dic:
+    # "Daniel Paraíso" / "Danli el Paraíso" → Danlí, El Paraíso (ciudad, depto.)
+    out = re.sub(r"\b(?:Daniel|Danl[ií])\s*,?\s+(?:el\s+)?Para[ií]so\b",
+                 "Danlí, El Paraíso", out, flags=re.IGNORECASE)
+    # "Spulgun" / "Spoolcon" / "spul gan" → Spoolgun
+    out = re.sub(r"\bsp(?:u|oo)l\s?(?:gun|gan|con|can)\b", "Spoolgun", out,
+                 flags=re.IGNORECASE)
+    # "Pio 80" / "pe 80" → P80 (antorcha de plasma)
+    out = re.sub(r"\b(?:p[ií]o|pe)\s?80\b", "P80", out, flags=re.IGNORECASE)
     if out != text:
         log_action("Whisper", "transcript_cleaned", out[:120])
     return out
@@ -3539,6 +3697,43 @@ def _parse_confirmation_response(text: str, items: list[dict]) -> dict:
     return {"action": "ambiguous"}
 
 
+_SPEC_DIAM_RE = re.compile(
+    r"(?<![\d/.])(?:\d{1,2}/\d{1,2}|0?\.\d{2,3}|\d(?:\.\d)?\s?mm)(?![\d/])", re.IGNORECASE)
+_SPEC_WEIGHT_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:lbs?|libras?|kg|kilos?)\b", re.IGNORECASE)
+
+
+def _carry_item_specs(new_text: str, old_name: str) -> str:
+    """v32.4: al corregir el PRODUCTO de un item ('2 rollos de e71t-gs de 2
+    libras'), si la corrección no trae diámetro o peso de presentación y el
+    item que se corrige sí, se conservan los del item. Caso real 11-dic: el
+    cambio de rollo de 10 a 2 libras devolvió el de 0.030" en vez del 0.035"."""
+    if not new_text or not old_name:
+        return new_text
+    # solo si es el MISMO tipo de producto (comparten un código/palabra, o es
+    # un cambio de electrodo por otro electrodo); si no, no se arrastra nada
+    _generic = {"para", "con", "rollo", "rollos", "libra", "libras", "lbs", "und",
+                "unidad", "unidades", "electrodo", "electrodos", "boquilla", "boquillas",
+                "varilla", "varillas", "microalambre", "alambre", "antorcha", "marca"}
+    _tok = lambda t: {w for w in re.findall(r"[a-z0-9]+", _strip_accents(t).lower())
+                      if len(w) >= 3 and not w.isdigit() and w not in _generic}
+    same_family = bool(_tok(new_text) & _tok(old_name)) or (
+        "ELECTRODO" in old_name.upper() and re.search(r"\bE?\d{4}\b", new_text))
+    if not same_family:
+        return new_text
+    out = new_text
+    if not _SPEC_DIAM_RE.search(out):
+        m = _SPEC_DIAM_RE.search(old_name)
+        if m:
+            out += f" {m.group(0)}"
+    if not _SPEC_WEIGHT_RE.search(new_text):
+        m = _SPEC_WEIGHT_RE.search(old_name)
+        if m:
+            out += f" {m.group(0)}"
+    if out != new_text:
+        log_action("ConfirmAgent", "specs_carried", f"'{new_text}' → '{out}'")
+    return out
+
+
 def _apply_one_correction(pc: dict, correction: dict) -> tuple[bool, str]:
     """Apply a single correction (item_index + field + new_value) to pc['line_items'].
     Returns (ok, error_msg). Mutates pc in place."""
@@ -3565,7 +3760,7 @@ def _apply_one_correction(pc: dict, correction: dict) -> tuple[bool, str]:
         # "vidrio #12 200 unidades" — bot said "Aplicando corrección" but the
         # PDF still had the old BOQUILLA TIG line).
         # Now go straight to the catalog matcher.
-        new_value_str = str(new_value).strip()
+        new_value_str = _carry_item_specs(str(new_value).strip(), li.get("name") or "")
         # Use the existing unit if available — keeps the LB/UND/KG narrowing
         # consistent with what the customer originally asked for that line.
         prev_unit = li.get("unit") or ""
@@ -6485,15 +6680,25 @@ def _load_expreco_rates() -> list:
     return _EXPRECO_RATES
 
 
+_HN_DEPTOS = {"EL PARAISO", "CORTES", "YORO", "COLON", "COPAN", "CHOLUTECA",
+              "COMAYAGUA", "LA PAZ", "SANTA BARBARA", "OCOTEPEQUE", "INTIBUCA",
+              "VALLE", "ATLANTIDA", "LEMPIRA", "OLANCHO", "FRANCISCO MORAZAN",
+              "GRACIAS A DIOS", "ISLAS DE LA BAHIA"}
+
+
 def _expreco_match_destino(text: str, origen: str):
     """Devuelve (fila única | None, candidatos ambiguos). Solo filas CAJA."""
     tnorm = " " + _flete_norm(text) + " "
     ttokens = set(tnorm.split())
     best, best_key = [], (0.0, 0)
+    full_hits = []
     for r in _load_expreco_rates():
         if r["origen"] != origen or r["encomienda"] != "CAJA":
             continue
         dn = _flete_norm(r["destino"])
+        _pos = tnorm.find(f" {dn} ")
+        if _pos >= 0:
+            full_hits.append((_pos, dn, r))
         dtokens = [t for t in dn.split() if t]
         matched = [t for t in dtokens if t in ttokens]
         # exigir al menos un token "fuerte" (no stopword) presente
@@ -6509,6 +6714,17 @@ def _expreco_match_destino(text: str, origen: str):
             best_key, best = key, [r]
         elif key == best_key:
             best.append(r)
+    # v32.4: 'Danlí, El Paraíso' / 'Tocoa, Colón' = ciudad + departamento. Si
+    # el texto nombra completo un destino y DESPUÉS un departamento que también
+    # es destino del tarifario, gana la ciudad (antes ganaba el nombre más largo).
+    if full_hits:
+        full_hits.sort(key=lambda h: h[0])
+        first_pos, first_dn, first_row = full_hits[0]
+        later = [h for h in full_hits[1:] if h[0] >= first_pos + len(first_dn)]
+        if (first_dn not in _HN_DEPTOS and later
+                and all(h[1] in _HN_DEPTOS for h in later)
+                and len(later) == len(full_hits) - 1):
+            return first_row, []
     if len(best) == 1:
         return best[0], []
     if len(best) > 1:
@@ -7062,6 +7278,13 @@ def _tool_crear_cotizacion(args: dict, ctx: dict) -> dict:
                 customer_id=zoho_customer_id, customer_name=customer_name,
                 line_items=line_items, total=total)
             _send_confirmation_prompt(from_number, line_items, total, est_number)
+        # v32.4: referencia de la última cotización del chat (para cambiarle
+        # el cliente sin duplicarla, aunque ya haya vencido la confirmación).
+        meta["agent_last_quote"] = {
+            "estimate_id": est_id, "estimate_number": est_number,
+            "customer_id": zoho_customer_id, "customer_name": customer_name,
+            "line_items": [dict(li) for li in line_items], "total": total,
+            "at": datetime.now().isoformat()}
         save_state(state)
     resumen = "; ".join(f"{li['quantity']:g} {li.get('unit') or 'UND'} {li['name']}"
                         for li in line_items)
@@ -7074,6 +7297,66 @@ def _tool_crear_cotizacion(args: dict, ctx: dict) -> dict:
             "total_con_isv": total, "lineas": resumen, "flete": flete_info,
             "nota": "Ya se le envió a Daniel el resumen, el PDF y el menú de revisión. "
                     "Respondé con UNA línea corta, sin repetir el detalle."}
+
+
+def _tool_cambiar_cliente_cotizacion(args: dict, ctx: dict) -> dict:
+    """v32.4: cambia el cliente de la ÚLTIMA cotización creada en este chat
+    (misma estimación en Zoho) en vez de crear una duplicada."""
+    from_number = ctx.get("from_number", "")
+    state = ctx.get("state")
+    if state is None:
+        return {"error": "sin estado de conversación"}
+    cliente = (args.get("cliente") or "").strip()
+    if not cliente:
+        return {"error": "falta el nombre del cliente nuevo"}
+    meta = get_conv_meta(state, from_number)
+    pc = meta.get("pending_confirmation")
+    if pc and _confirmation_expired(pc):
+        pc = None
+    target = pc or _agent_last_quote(meta)
+    if not target or not target.get("estimate_id"):
+        return {"error": "no hay una cotización reciente de este chat para cambiar. "
+                         "Si Daniel da el número ('la que termina en 7125'), que lo diga así."}
+    ref = re.sub(r"\D", "", str(args.get("estimate_number") or ""))
+    num = str(target.get("estimate_number") or "")
+    if ref and not re.sub(r"\D", "", num).endswith(ref.lstrip("0") or ref):
+        return {"error": f"solo puedo cambiar la última cotización de este chat ({num}). "
+                         "Para otra, que Daniel diga 'a la que termina en NNNN…'."}
+    customer_name, _down, _msg = _authorize_pricebook(from_number, cliente)
+    if _is_test_mode():
+        customer_id = "TEST-CUSTOMER"
+    else:
+        customer_id = zoho_get_or_create_customer(customer_name, from_number)
+    if not customer_id:
+        return {"error": f"no pude ubicar ni crear el cliente '{customer_name}' en Zoho"}
+    if "salesperson_id" in target:
+        sp_id = target.get("salesperson_id") or ""
+    else:
+        sp_id = (_salesperson_for(from_number) or ("", ""))[0]
+    upd = zoho_update_estimate(target["estimate_id"], customer_id,
+                               target.get("line_items", []), salesperson_id=sp_id)
+    if not upd:
+        return {"error": "Zoho no aceptó el cambio de cliente (la cotización quedó como estaba)"}
+    total = float(upd.get("total", target.get("total", 0)) or 0)
+    for q in (pc, meta.get("agent_last_quote")):
+        if q and q.get("estimate_id") == target["estimate_id"]:
+            q["customer_id"] = customer_id
+            q["customer_name"] = customer_name
+            q["total"] = total
+    wa_send(from_number, f"✅ *Cotización #{num}* ahora a nombre de: {customer_name}\n"
+                         f"*Total (ISV incluido):* L{total:,.2f}\n\n📄 Enviando el PDF ahora...")
+    pdf_bytes = zoho_get_estimate_pdf(target["estimate_id"])
+    if pdf_bytes:
+        wa_send_document(from_number, pdf_bytes, f"Cotizacion_SUMIN_{num}.pdf",
+                         f"Cotización #{num} — SUMIN")
+    save_state(state)
+    ctx["quote_changed"] = True
+    ctx.setdefault("notes", []).append(
+        f"[Cotización #{num}: cliente cambiado a {customer_name}. Total L{total:,.2f}]")
+    log_action("Agent", "quote_customer_changed", f"{num} → {customer_name}")
+    return {"ok": True, "estimate_number": num, "cliente": customer_name,
+            "total_con_isv": total,
+            "nota": "Ya se le envió a Daniel el aviso y el PDF nuevo. Respondé UNA línea corta."}
 
 
 _AGENT_TOOL_DEFS = [
@@ -7097,6 +7380,12 @@ _AGENT_TOOL_DEFS = [
          "flete_origen": {"type": "string", "description": "Solo si dijo 'desde Tegucigalpa'. Por defecto San Pedro Sula."},
          "flete_peso_lbs": {"type": "number", "description": "Peso del envío en libras, solo si Daniel lo dicta o si el pedido no tiene peso propio (accesorios)."}},
          "required": ["cliente", "items"]}},
+    {"name": "cambiar_cliente_cotizacion",
+     "description": "Cambia el CLIENTE de la última cotización creada en este chat (la misma estimación en Zoho, sin duplicar) y le reenvía el PDF a Daniel. Usala cuando diga 'ponela a nombre de X', 'era consumidor final' o corrija el nombre justo después de crearla.",
+     "input_schema": {"type": "object", "properties": {
+         "cliente": {"type": "string", "description": "Nombre nuevo del cliente; 'Consumidor Final' si dijo sin nombre."},
+         "estimate_number": {"type": "string", "description": "Opcional: número (o últimos dígitos) si Daniel lo mencionó."}},
+         "required": ["cliente"]}},
     {"name": "costo_item",
      "description": "SOLO INTERNO: costo de un producto — últimas entradas del proveedor (facturas u órdenes de compra, FOB y liquidado) y costo promedio en libros.",
      "input_schema": {"type": "object", "properties": {
@@ -7124,10 +7413,12 @@ _AGENT_TOOL_DEFS = [
          "cliente_id": {"type": "string"}}, "required": ["producto", "desde", "hasta"]}},
 ]
 _AGENT_INTERNAL_ONLY_TOOLS = {"costo_item", "tabla_costos_proveedor", "ventas_item"}
-_AGENT_CTX_TOOLS = {"crear_cotizacion"}      # reciben el contexto del turno
+_AGENT_WRITE_TOOLS = {"crear_cotizacion", "cambiar_cliente_cotizacion"}
+_AGENT_CTX_TOOLS = set(_AGENT_WRITE_TOOLS)   # reciben el contexto del turno
 _AGENT_TOOL_FUNCS = {
     "buscar_items": _tool_buscar_items,
     "crear_cotizacion": _tool_crear_cotizacion,
+    "cambiar_cliente_cotizacion": _tool_cambiar_cliente_cotizacion,
     "costo_item": _tool_costo_item,
     "tabla_costos_proveedor": _tool_tabla_proveedor,
     "calcular_flete_expreco": _tool_flete,
@@ -7139,7 +7430,7 @@ _AGENT_TOOL_FUNCS = {
 def _agent_tools_for(from_number: str) -> list:
     tools = _AGENT_TOOL_DEFS
     if not AGENT_QUOTES_ENABLED:
-        tools = [t for t in tools if t["name"] != "crear_cotizacion"]
+        tools = [t for t in tools if t["name"] not in _AGENT_WRITE_TOOLS]
     if from_number == DANIEL_PHONE:
         return tools
     return [t for t in tools if t["name"] not in _AGENT_INTERNAL_ONLY_TOOLS]
@@ -7152,9 +7443,9 @@ def _dispatch_agent_tool(name: str, args: dict, from_number: str,
         return {"error": f"tool desconocida: {name}"}
     if name in _AGENT_INTERNAL_ONLY_TOOLS and from_number != DANIEL_PHONE:
         return {"error": "esta herramienta es exclusiva del número founder"}
-    if name == "crear_cotizacion" and (from_number not in INTERNAL_AGENT_NUMBERS
+    if name in _AGENT_WRITE_TOOLS and (from_number not in INTERNAL_AGENT_NUMBERS
                                        or not AGENT_QUOTES_ENABLED):
-        return {"error": "crear_cotizacion no está habilitada para este número"}
+        return {"error": f"{name} no está habilitada para este número"}
     try:
         if name in _AGENT_CTX_TOOLS:
             return fn(args or {}, ctx if ctx is not None else {"from_number": from_number})
@@ -7170,20 +7461,22 @@ REGLAS GENERALES:
 - Dato primero, mensajes cortos. Formato de precios: monto + 'lempiras' + unidad en palabras ('322 lempiras cada uno', '51.75 lempiras cada libra'). Precios al cliente llevan ISV 15%; costos y datos internos se dan tal cual.
 - Las respuestas de PRECIO deben ser REENVIABLES al cliente tal cual: NO menciones stock, costos, márgenes ni nada interno en ellas. Daniel suele reenviar ese mensaje directo al cliente. Stock solo si te lo piden explícitamente ('¿hay stock?', '¿cuánto hay?'), y en mensaje aparte del precio.
 - MARCAS: Daniel normalmente NO oferta W.A. (Washington Alloy). Para precios da UN SOLO precio por producto: el de American Alloy (A.A.); si no existe en A.A., el de otra marca. NO armes menús de opciones A.A./W.A. y NO menciones la marca en la respuesta (ni 'A.A.' ni el nombre). W.A. únicamente si te lo piden explícitamente ('el W.A.', 'el Washington').
-- La única escritura permitida es crear_cotizacion (estimaciones). Facturas, compras e inventario son SOLO LECTURA. NUNCA inventes montos, fechas ni cantidades — si una herramienta no da el dato, decilo.
-- Memoria de la conversación: los mensajes anteriores son contexto válido. Una corrección o un dato suelto de Daniel ('no, son 10 libras', 'de un octavo', 'a nombre de Juan') se refiere al pedido en curso: combinalo con lo ya dicho y NO vuelvas a preguntar lo que ya sabés.
+- La única escritura permitida son las cotizaciones (crear_cotizacion y cambiar_cliente_cotizacion). Facturas, compras e inventario son SOLO LECTURA. NUNCA inventes montos, fechas ni cantidades — si una herramienta no da el dato, decilo.
+- CONTEXTO: Daniel cotiza para MUCHOS clientes distintos en este mismo chat. Cada pedido de cotización es INDEPENDIENTE: lleva solo los productos, cantidades, cliente y envío que él diga en ESE pedido (y en lo que responda a tus preguntas sobre ese pedido). NUNCA le metas productos, cliente ni destino de pedidos, consultas o cotizaciones anteriores, salvo que lo pida explícito ('agregale lo anterior', 'lo mismo que la otra', 'cotizame eso'). Tampoco ofrezcas menús del tipo '¿lo del P80 o lo del flujómetro?' con pedidos viejos: si un dato suelto podría ser de dos pedidos, es del MÁS RECIENTE.
+- Una corrección o un dato suelto de Daniel ('no, son 10 libras', 'de un octavo', 'a nombre de Juan') se refiere al pedido en curso: combinalo con lo ya dicho y NO vuelvas a preguntar lo que ya sabés. Si un mensaje trae varias líneas, son mensajes que mandó seguidos: leelos como uno solo.
+- No prometas 'de ahora en adelante…': no guardás memoria de un día para otro; simplemente hacelo bien en este turno.
 - NOTAS DE VOZ: la transcripción puede traer errores ('tensil' = Tensile Weld, 'un octavo' = 1/8, 'tres treinta y dos' = 3/32, 'crown car' = Chrome Carb, 'robles' = rollos, '800' o 'E800' = electrodo tipo Inconel NiCrFe-3). Interpretá con criterio de soldadura. Si de verdad es ambiguo, hacé UNA sola pregunta concreta.
 
 COTIZACIONES (crear_cotizacion):
 - Cuando Daniel pida cotizar ('cotizar', 'cotizame', 'cotización de…', o una lista de productos con cantidades para un cliente): (1) buscá cada producto con buscar_items (podés llamarla varias veces en el mismo paso), (2) elegí el item correcto, (3) llamá crear_cotizacion UNA vez con todos los items. No pidas confirmación previa: si producto, cantidad y cliente están claros, creala de una — la herramienta ya le manda el resumen, el PDF y el menú para corregir.
 - CANTIDAD: usá EXACTAMENTE la que dijo Daniel ('10 libras de X' = cantidad 10, unidad LB; '800 libras' = 800). NUNCA pongas 1 por defecto. Si un producto no trae cantidad, preguntá solo ese dato.
 - UNIDADES: electrodos revestidos y varillas de aporte van por LIBRA (unidad LB); si pide kilos, unidad KG (la herramienta convierte el precio). Tungsteno TIG, EPP, equipos y accesorios van por pieza (omití 'unidad'). Microalambre y alambre tubular van por ROLLO: '3 rollos de ER70S-6 0.035 de 33 libras' = el item de 33 LBS, cantidad 3, unidad ROLLO; si dice solo libras de microalambre ('33 libras de ER70S-6') es 1 rollo de ese peso. 'Caja' de electrodo: es de 10 o de 50 lbs → pasala a libras (2 cajas de 50 = 100 LB); si no dijo el tamaño, preguntá '¿caja de 10 o de 50 lbs?'.
-- ELEGIR EL ITEM: diámetro/fracción (1/8, 3/32, 0.035…), peso de presentación (rollo de 2, 10, 11, 33 lbs), talla y aleación deben coincidir EXACTO con lo pedido. Si esa combinación no existe NO sustituyas: decile qué presentaciones sí hay y preguntá. Marca American Alloy (A.A.) por defecto; W.A. solo si lo pide. El 7018 por defecto es el 'ESPECIAL' (no E-Strike). INOXIDABLES: en ELECTRODO, '308' / '309' / '316' a secas es el 308-16 / 309-16 / 316-16 (SIN L); el L (308L-16…) solo si Daniel dice la L. Si en ese diámetro solo existe la versión L, avisale y preguntá antes de cotizarla. En varilla de aporte y microalambre solo existe la versión L (ER308L, ER309L, ER316L): ahí '308' = ER308L sin preguntar. Si buscar_items trae 'sugerido', es el match afinado del catálogo: usalo salvo que contradiga lo pedido. Si falta el diámetro de un electrodo, varilla o tungsteno, preguntá (no asumas).
+- ELEGIR EL ITEM: diámetro/fracción (1/8, 3/32, 0.035…), peso de presentación (rollo de 2, 10, 11, 33 lbs), talla y aleación deben coincidir EXACTO con lo pedido. Si esa combinación no existe NO sustituyas: decile qué presentaciones sí hay y preguntá. Marca American Alloy (A.A.) por defecto; W.A. solo si lo pide. El 7018 por defecto es el 'ESPECIAL' (no E-Strike). INOXIDABLES: en ELECTRODO, '308' / '309' / '316' a secas es el 308-16 / 309-16 / 316-16 (SIN L); el L (308L-16…) solo si Daniel dice la L. Si en ese diámetro solo existe la versión L, avisale y preguntá antes de cotizarla. En varilla de aporte y microalambre solo existe la versión L (ER308L, ER309L, ER316L): ahí '308' = ER308L sin preguntar. Si buscar_items trae 'sugerido', es el match afinado del catálogo: usalo salvo que contradiga lo pedido. Si falta el diámetro de un electrodo, varilla o tungsteno, preguntá (no asumas). Igual con el PESO DEL ROLLO: si el microalambre/tubular existe en varias presentaciones (2, 10, 11, 33 lbs) y Daniel no dijo de cuántas libras, preguntá '¿rollo de 2 o de 10 libras?' en vez de escoger una.
 - CLIENTE: si dijo 'a nombre de X' / 'en nombre de X' / 'para X', usá ese nombre tal cual (la herramienta busca el cliente existente en Zoho). Si no dijo cliente, preguntá '¿A nombre de quién?' y esperá la respuesta. 'Sin nombre' o 'consumidor final' → 'Consumidor Final'. NUNCA reutilices el cliente de una cotización anterior.
 - ENVÍO: si pide 'con envío', 'con flete' o 'mandarlo a <lugar>', pasá flete_destino (y flete_origen solo si dice 'desde Tegucigalpa'). La herramienta agrega la línea FLETE DE MERCADERIA calculada con el peso del pedido. Si responde que el destino es ambiguo o no está, preguntale a Daniel cuál es — no la crees sin el flete por tu cuenta.
 - Si un producto no existe en catálogo, cotizá los demás y avisá cuál faltó. Lo que SUMIN no vende (tubos, láminas, tornillos, discos, lijas): no lo busques, solo avisá que no se maneja.
 - Después de crear_cotizacion respondé UNA línea ('Listo, EST-007500.') más cualquier aviso; no repitas el detalle.
-- Si hay una 'COTIZACIÓN RECIÉN ENVIADA' en el contexto y Daniel quiere cambiarla, decile que responda con el número de item y el cambio (ej. '2: cantidad 10') o que use 'Revisar items'; creá una cotización nueva solo si él la pide.
+- CAMBIAR UNA COTIZACIÓN YA CREADA: si Daniel quiere cambiarle el CLIENTE a la última cotización ('ponela a nombre de X', 'era consumidor final', o un nombre suelto justo después de crearla), usá cambiar_cliente_cotizacion: actualiza ESA MISMA cotización y reenvía el PDF. NO crees otra cotización para eso (quedan duplicadas en Zoho). Para cambiar items o cantidades decile que responda con el número de item y el cambio (ej. '2: cantidad 10') o que use 'Revisar items'. Creá una cotización nueva solo si él pide otra.
 
 CONSULTAS:
 - Para comparaciones ('¿y el mes anterior?', '¿cuál azucarera se lleva más?') llamá las herramientas las veces que haga falta y resumí la comparación.
@@ -7193,11 +7486,12 @@ CONSULTAS:
 """
 
 
-def _agent_history_msgs(history: list, text: str) -> list:
+def _agent_history_msgs(history: list, text: str, limit: int = 14) -> list:
     """Historial válido para la API: solo user/assistant con texto, empezando
-    por un mensaje del usuario."""
+    por un mensaje del usuario. `limit` = cuántos mensajes previos entran."""
     msgs = []
-    for m in (history or [])[-14:]:
+    limit = max(0, min(int(limit), 14))
+    for m in ((history or [])[-limit:] if limit else []):
         role, content = m.get("role"), m.get("content")
         if role in ("user", "assistant") and isinstance(content, str) and content.strip():
             msgs.append({"role": role, "content": content})
@@ -7205,6 +7499,94 @@ def _agent_history_msgs(history: list, text: str) -> list:
         msgs.pop(0)
     msgs.append({"role": "user", "content": text})
     return msgs
+
+
+# ─── CONTEXTO DEL AGENTE POR EPISODIOS (v32.4) ───────────────────────────────
+# Queja de Daniel (11-dic): "siento que te estás trabajando a veces con
+# cotizaciones viejas… yo le cotizo a varios clientes". El agente veía SIEMPRE
+# los últimos 14 mensajes sin importar cuánto tiempo hubiera pasado ni cuántas
+# cotizaciones se hubieran cerrado en medio. Ahora el contexto se corta:
+#   • al CREAR una cotización → queda solo ese último intercambio;
+#   • tras AGENT_CTX_IDLE_MIN minutos sin hablar → queda solo el último
+#     intercambio (por si es la respuesta a una pregunta del bot);
+#   • tras AGENT_CTX_HARD_MIN minutos, o si Daniel dice 'cotización nueva',
+#     'olvidá todo', 'para otro cliente' → empieza en limpio.
+# La última cotización creada se le pasa aparte, como referencia cerrada.
+AGENT_CTX_IDLE_MIN = int(os.environ.get("AGENT_CTX_IDLE_MIN", "30"))
+AGENT_CTX_HARD_MIN = int(os.environ.get("AGENT_CTX_HARD_MIN", "240"))
+AGENT_LAST_QUOTE_HOURS = 12
+_AGENT_FRESH_RE = re.compile(
+    r"\b(?:olvid[aáeé](?:lo|te|me|alo)?\s+(?:de\s+)?(?:todo|lo\s+anterior|lo\s+dem[aá]s|"
+    r"lo\s+de\s+antes)|borr[aáoó]n|borr[aá]\s+(?:todo|lo\s+anterior)|"
+    r"(?:empez|comenz)\w*\s+de\s+cero|desde\s+cero|"
+    r"(?:para|a)\s+otro\s+cliente|otra\s+cotizaci[oó]n|"
+    r"nueva\s+cotizaci[oó]n|cotizaci[oó]n\s+nueva)\b", re.IGNORECASE)
+
+
+# Palabras que apuntan a algo dicho antes ('cotizame eso', 'de esta varilla',
+# 'lo mismo', 'agregale'): con ellas el pedido SÍ necesita el contexto previo.
+_AGENT_BACKREF_RE = re.compile(
+    r"\b(?:es[oa]s?|est[eoa]s?|aquell[oa]s?|lo\s+mismo|l[ao]s?\s+mism[oa]s?|el\s+mismo|"
+    r"l[oa]\s+anterior|l[oa]s\s+anteriores|ambos|ambas|agr[eé]g\w*|añad\w*|"
+    r"s[uú]m[aá]\w*|tambi[eé]n|adem[aá]s|igual\s+que|la\s+otra|el\s+otro|"
+    r"cot[ií]z\w*l[aoe]s?)\b", re.IGNORECASE)
+
+
+def _minutes_since(iso: str):
+    try:
+        return max(0.0, (datetime.now() - datetime.fromisoformat(iso)).total_seconds() / 60.0)
+    except Exception:
+        return None
+
+
+def _agent_last_quote(meta: dict):
+    lq = meta.get("agent_last_quote")
+    if not lq:
+        return None
+    age = _minutes_since(lq.get("at", ""))
+    if age is None or age > AGENT_LAST_QUOTE_HOURS * 60:
+        return None
+    return lq
+
+
+def _agent_ctx_window(meta: dict, history: list, text: str) -> tuple:
+    """Devuelve (n, idle_min): cuántos mensajes del final del historial son del
+    episodio en curso y cuántos minutos pasaron desde el último turno."""
+    history = history or []
+    idle = _minutes_since(meta.get("agent_last_at", ""))
+    if "agent_ctx_n" not in meta:
+        n = len(history)
+    else:
+        n = int(meta.get("agent_ctx_n") or 0)
+        # mensajes que otros flujos (costos, correcciones, fotos) agregaron al
+        # historial después del último turno del agente también son contexto
+        mark = meta.get("agent_last_stored")
+        if mark:
+            for back, m in enumerate(reversed(history)):
+                if m.get("role") == "assistant" and m.get("content") == mark:
+                    n += back
+                    break
+    if _AGENT_FRESH_RE.search(text or ""):
+        n = 0
+    elif (_explicit_new_quote_request(text) and len(text or "") >= 40
+          and re.search(r"(?<![\w.,/])\d{1,4}(?:[.,/]\d{1,3})?(?![\w/])", text)
+          and not _AGENT_BACKREF_RE.search(text)):
+        # 'Cotizame dos boquillas de 1.3 y cuatro electrodos con envío a Tocoa':
+        # un pedido completo, que no se refiere a nada anterior → en limpio.
+        n = 0
+    elif idle is not None and idle > AGENT_CTX_HARD_MIN:
+        n = 0
+    elif idle is not None and idle > AGENT_CTX_IDLE_MIN:
+        n = min(n, 2)
+    return max(0, min(n, 14, len(history))), idle
+
+
+def _fmt_ago(minutes) -> str:
+    if minutes is None:
+        return "hace un rato"
+    if minutes < 90:
+        return f"hace {int(round(minutes))} min"
+    return f"hace {minutes / 60.0:.1f} h"
 
 
 def _agent_run(model: str, system: str, tools: list, msgs: list, ctx: dict) -> str:
@@ -7240,18 +7622,38 @@ def internal_agent_respond(from_number: str, from_name: str, text: str, state: d
         state["conversations"][from_number] = []
     history = state["conversations"][from_number]
     meta = get_conv_meta(state, from_number)
-    msgs = _agent_history_msgs(history, text)
+    ctx_n, idle_min = _agent_ctx_window(meta, history, text)
+    msgs = _agent_history_msgs(history, text, limit=ctx_n)
+    if ctx_n < min(len(history), 14):
+        log_action("Agent", "context_cut",
+                   f"prev={ctx_n}/{len(history)} idle={_fmt_ago(idle_min)}")
     tools = _agent_tools_for(from_number)
     system = _AGENT_SYSTEM + f"\nHoy es {datetime.now().strftime('%Y-%m-%d')}."
+    if ctx_n and idle_min is not None and idle_min > AGENT_CTX_IDLE_MIN:
+        system += (f"\nOJO: el intercambio anterior fue {_fmt_ago(idle_min)}. Tomalo en "
+                   "cuenta SOLO si el mensaje nuevo es claramente la respuesta a tu "
+                   "última pregunta o una corrección de eso; si no, es un pedido nuevo "
+                   "e independiente.")
     pc = meta.get("pending_confirmation")
-    if pc and not _confirmation_expired(pc):
-        system += (f"\nCOTIZACIÓN RECIÉN ENVIADA (abierta a correcciones): "
-                   f"{pc.get('estimate_number')} a nombre de {pc.get('customer_name', '')}: "
+    if pc and _confirmation_expired(pc):
+        pc = None
+    lq = pc or _agent_last_quote(meta)
+    if lq:
+        _age = (_fmt_ago(_minutes_since(meta.get("agent_last_quote", {}).get("at", "")))
+                if meta.get("agent_last_quote", {}).get("estimate_id") == lq.get("estimate_id")
+                else "recién")
+        system += (f"\nÚLTIMA COTIZACIÓN CREADA EN ESTE CHAT ({_age}): "
+                   f"{lq.get('estimate_number')} a nombre de {lq.get('customer_name', '')}: "
                    + "; ".join(f"{i}) {li.get('quantity', 0):g} {li.get('unit') or 'UND'} "
                                f"{li.get('name', '')}"
-                               for i, li in enumerate(pc.get("line_items", []), 1)))
+                               for i, li in enumerate(lq.get("line_items", []), 1))
+                   + ". Ya está CERRADA: es solo referencia por si Daniel pide cambiarle "
+                     "el cliente (cambiar_cliente_cotizacion) o corregir items "
+                     + ("('Revisar items' o 'N: cambio')" if pc else
+                        "(que diga 'a la que termina en NNNN agregale/cambiale…')")
+                   + ". Un pedido nuevo NO hereda de ella cliente, productos ni envío.")
     ctx = {"from_number": from_number, "from_name": from_name, "state": state,
-           "notes": [], "quote_sent": False}
+           "notes": [], "quote_sent": False, "quote_changed": False}
     response_text = None
     for model in _brain_chain([AGENT_BRAIN_MODEL, SALES_BRAIN_MODEL,
                                SALES_BRAIN_FALLBACK_MODEL]):
@@ -7272,7 +7674,15 @@ def internal_agent_respond(from_number: str, from_name: str, text: str, state: d
         else:
             sales_agent(from_number, from_name, text, state)
         return
-    if not response_text and not ctx["quote_sent"]:
+    acted = ctx["quote_sent"] or ctx.get("quote_changed")
+    # v32.4: si mientras pensaba llegó otro mensaje de Daniel ('a nombre de X'
+    # justo después de la nota de voz), NO se manda esta respuesta: se vuelve a
+    # procesar todo junto, en un solo turno. Nunca si ya se creó/cambió algo.
+    if (not acted and _has_pending_text(from_number)
+            and _requeue_with_followup(from_number, from_name, text)):
+        log_action("Agent", "requeued_with_followup", text[:80])
+        return
+    if not response_text and not acted:
         response_text = "No pude completar la consulta — intentá reformularla."
     if response_text:
         wa_send(from_number, response_text)
@@ -7280,6 +7690,13 @@ def internal_agent_respond(from_number: str, from_name: str, text: str, state: d
     history.append({"role": "user", "content": text})
     history.append({"role": "assistant", "content": stored})
     state["conversations"][from_number] = history[-20:]
+    # episodio: al crear una cotización el contexto vuelve a quedar en ese
+    # último intercambio; si no, crece con este turno.
+    meta["agent_ctx_n"] = 2 if ctx["quote_sent"] else min(ctx_n + 2, 14)
+    meta["agent_last_at"] = datetime.now().isoformat()
+    meta["agent_last_stored"] = stored
+    with _PHONE_MUTEX:
+        _PHONE_REQUEUES.pop(from_number, None)
     if from_name and from_name != from_number:
         meta["name"] = from_name
     meta["last_active"] = datetime.now().isoformat()
@@ -7781,6 +8198,16 @@ def cost_agent(from_number: str, text: str, state: dict) -> bool:
     except Exception as e:
         log_action("CostAgent", "extract_error", str(e)[:120])
     if not products:
+        # v32.4: caso real 11-dic ('costo del portaelectrodos 600 amps y también
+        # del ancla sólida'): el extractor no separó nada y solo se contestó el
+        # primer producto. Si la pregunta junta varias cosas, la resuelve el
+        # agente (llama costo_item una vez por producto).
+        if (AGENT_QUOTES_ENABLED and has_kw
+                and re.search(r"\s+y\s+|\btambi[eé]n\b", query, re.IGNORECASE)):
+            log_action("CostAgent", "multi_to_agent", query[:80])
+            meta.pop("cost_mode_at", None)      # los seguimientos también al agente
+            save_state(state)
+            return False
         products = [query]
     products = products[:4]
 
@@ -7893,12 +8320,136 @@ def cost_agent(from_number: str, text: str, state: dict) -> bool:
     return True
 
 
+# v32.4: UN mensaje a la vez por número. Daniel suele mandar una nota de voz
+# y a los pocos segundos un texto ('a nombre de Sirel'); antes los dos se
+# procesaban en paralelo, ninguno veía al otro y el segundo en guardar borraba
+# el intercambio del primero. Ahora hacen fila por número, y en los números de
+# Daniel los que llegan seguidos se contestan juntos, en un solo turno.
+_PHONE_LOCKS: dict = {}
+_PHONE_PENDING: dict = {}
+_PHONE_REQUEUES: dict = {}
+_PHONE_MUTEX = threading.Lock()
+
+
+def _phone_lock(phone: str):
+    with _PHONE_MUTEX:
+        lk = _PHONE_LOCKS.get(phone)
+        if lk is None:
+            lk = _PHONE_LOCKS[phone] = threading.Lock()
+        return lk
+
+
+def _has_pending_text(phone: str) -> bool:
+    """¿Llegó otro texto/audio de este número mientras se procesaba el actual?"""
+    with _PHONE_MUTEX:
+        return any(m.get("type") in ("text", "audio")
+                   for m in _PHONE_PENDING.get(phone, []))
+
+
+def _requeue_with_followup(phone: str, from_name: str, text: str) -> bool:
+    """Devuelve el texto actual a la fila para contestarlo JUNTO con lo que
+    Daniel mandó después (máximo 2 veces seguidas)."""
+    with _PHONE_MUTEX:
+        if _PHONE_REQUEUES.get(phone, 0) >= 2:
+            return False
+        _PHONE_REQUEUES[phone] = _PHONE_REQUEUES.get(phone, 0) + 1
+        _PHONE_PENDING.setdefault(phone, []).insert(0, {
+            "from": phone, "from_name": from_name, "type": "text",
+            "text": {"body": text}, "_requeued": True})
+    return True
+
+
+def _audio_message_to_text(message_data: dict) -> bool:
+    """Transcribe una nota de voz y deja el mensaje como texto. False si no se pudo."""
+    audio_obj = message_data.get("audio", {}) or {}
+    media_id = audio_obj.get("id", "")
+    if not media_id:
+        return False
+    mime_type = audio_obj.get("mime_type", "audio/ogg")
+    log_action("Orchestrator", "audio_received", f"media={media_id} mime={mime_type}")
+    audio_bytes = wa_download_audio(media_id)
+    transcript = transcribe_audio_whisper(audio_bytes, mime_type) if audio_bytes else ""
+    transcript = _clean_transcript(transcript)
+    if not transcript:
+        return False
+    log_action("Orchestrator", "audio_transcript", transcript[:120])
+    message_data["type"] = "text"
+    message_data["text"] = {"body": transcript}
+    return True
+
+
+def _coalesce_messages(phone: str, batch: list) -> list:
+    """Números de Daniel: textos/audios que llegaron seguidos → un solo mensaje
+    de texto (en orden de llegada). El resto de números y de tipos no se toca."""
+    if phone not in INTERNAL_AGENT_NUMBERS or len(batch) < 2:
+        return batch
+    out, run = [], []
+
+    def _flush():
+        if len(run) == 1:
+            out.append(run[0])
+        elif run:
+            merged = dict(run[0])
+            merged["type"] = "text"
+            merged["text"] = {"body": "\n".join(
+                (m.get("text", {}) or {}).get("body", "") for m in run)}
+            merged["from_name"] = next(
+                (m.get("from_name") for m in run if m.get("from_name")), phone)
+            out.append(merged)
+            log_action("Orchestrator", "merged_messages", f"{phone} n={len(run)}")
+        run.clear()
+
+    for m in batch:
+        ok = m.get("type") == "text"
+        if m.get("type") == "audio":
+            try:
+                ok = _audio_message_to_text(m)
+            except Exception as e:
+                log_action("Orchestrator", "audio_error", str(e)[:120])
+                ok = False
+        if ok and (m.get("text", {}) or {}).get("body", "").strip():
+            run.append(m)
+        else:
+            _flush()
+            out.append(m)
+    _flush()
+    return out
+
+
 def orchestrate(message_data: dict):
+    phone = message_data.get("from", "")
     # v30.3: números internos (Daniel/equipo) no esperan el batching de 10s —
     # respuesta inmediata en modo asistente.
-    if not is_trusted_number(message_data.get("from", "")):
+    if not is_trusted_number(phone):
         time.sleep(10)
+    with _PHONE_MUTEX:
+        _PHONE_PENDING.setdefault(phone, []).append(message_data)
+    try:
+        with _phone_lock(phone):
+            while True:
+                with _PHONE_MUTEX:
+                    batch = _PHONE_PENDING.get(phone) or []
+                    _PHONE_PENDING[phone] = []
+                if not batch:
+                    break
+                for msg in _coalesce_messages(phone, batch):
+                    try:
+                        _orchestrate_one(msg)
+                    except Exception as e:
+                        # un mensaje que falla no debe tumbar a los que hacen fila
+                        log_action("Orchestrator", "error",
+                                   f"{type(e).__name__}: {str(e)[:160]}")
+                        if _is_test_mode():
+                            raise
+    finally:
+        with _PHONE_MUTEX:
+            if not _PHONE_PENDING.get(phone):
+                _PHONE_PENDING.pop(phone, None)
+                _PHONE_REQUEUES.pop(phone, None)
+        _release_memory()
 
+
+def _orchestrate_one(message_data: dict):
     state     = load_state()
     from_number = message_data.get("from", "")
     from_name   = message_data.get("from_name", from_number)
@@ -7966,28 +8517,17 @@ def orchestrate(message_data: dict):
 
     # ─── AUDIO (voice notes — transcribe via Whisper, route as text) ─────────
     if msg_type == "audio":
-        audio_obj = message_data.get("audio", {}) or {}
-        media_id  = audio_obj.get("id", "")
-        mime_type = audio_obj.get("mime_type", "audio/ogg")
-        if not media_id:
+        if not (message_data.get("audio", {}) or {}).get("id", ""):
             return
-        log_action("Orchestrator", "audio_received", f"media={media_id} mime={mime_type}")
-        audio_bytes = wa_download_audio(media_id)
-        transcript = transcribe_audio_whisper(audio_bytes, mime_type) if audio_bytes else ""
-        transcript = _clean_transcript(transcript)
-        if not transcript:
+        if not _audio_message_to_text(message_data):
             wa_send(
                 from_number,
                 "No pude entender la nota de voz 🎙️ ¿Podés escribirlo o reenviar el audio?",
             )
             return
-        log_action("Orchestrator", "audio_transcript", transcript[:120])
-        # Route the transcript as if it were a text message — re-enter the text branch
-        # by mutating message_data and falling through.
-        message_data["type"] = "text"
-        message_data["text"] = {"body": transcript}
+        # Route the transcript as if it were a text message — fall through to
+        # the text branch below.
         msg_type = "text"
-        # fall through to the text branch below
 
     if msg_type == "text":
         text = message_data.get("text", {}).get("body", "")
@@ -8005,6 +8545,8 @@ def orchestrate(message_data: dict):
             for _k in ("pending_quote", "pending_confirmation", "pending_unit_q",
                        "flete_ctx", "cost_mode_at", "last_cost_query"):
                 _meta_reset.pop(_k, None)
+            _meta_reset["agent_ctx_n"] = 0      # v32.4: el agente también en limpio
+            _meta_reset.pop("agent_last_stored", None)
             save_state(state)
             text = _NEW_QUOTE_RESET_RE.sub("cotización", text, count=1).strip()
             log_action("Orchestrator", "quote_context_reset", text[:80])

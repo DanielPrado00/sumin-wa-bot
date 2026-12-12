@@ -660,13 +660,13 @@ check("números del agente: ambos de Daniel, nadie más",
       main.INTERNAL_AGENT_NUMBERS == {"50497041381", "50433340477"})
 _t_founder = {t["name"] for t in main._agent_tools_for("50497041381")}
 _t_second  = {t["name"] for t in main._agent_tools_for("50433340477")}
-check("founder tiene las 7 tools (incluye costos, ventas y crear_cotizacion)",
-      _t_founder == {"buscar_items", "crear_cotizacion", "costo_item",
-                     "tabla_costos_proveedor", "calcular_flete_expreco",
+check("founder tiene las 8 tools (incluye costos, ventas y las de cotización)",
+      _t_founder == {"buscar_items", "crear_cotizacion", "cambiar_cliente_cotizacion",
+                     "costo_item", "tabla_costos_proveedor", "calcular_flete_expreco",
                      "listar_clientes", "ventas_item"})
 check("segundo número SIN costos/ventas (internas del founder)",
-      _t_second == {"buscar_items", "crear_cotizacion", "calcular_flete_expreco",
-                    "listar_clientes"})
+      _t_second == {"buscar_items", "crear_cotizacion", "cambiar_cliente_cotizacion",
+                    "calcular_flete_expreco", "listar_clientes"})
 check("dispatcher bloquea tool interna desde el segundo número",
       "exclusiva" in main._dispatch_agent_tool("costo_item", {"producto": "x"},
                                                "50433340477").get("error", ""))
@@ -1333,6 +1333,315 @@ check("caché: tope respetado, salen los más viejos",
 check("caché: documento vacío o inválido → {}",
       main._slim_zoho_doc({}) == {} and main._slim_zoho_doc(None) == {})
 check("memoria: _rss_mb devuelve un número razonable", 10 < main._rss_mb() < 4000)
+
+
+# ════════════════════════════════════════════════════════════════════════════
+section("22. Cotizaciones que se cruzan, fila por número y memoria (v32.4)")
+# ════════════════════════════════════════════════════════════════════════════
+import tempfile as _tf
+import threading as _th
+import time as _time
+
+# -- a) guardar el estado sin pisar lo que otro hilo escribió
+_tmpdir = _tf.mkdtemp()
+_orig_sf = main.STATE_FILE
+main.STATE_FILE = os.path.join(_tmpdir, "state.json")
+try:
+    with open(main.STATE_FILE, "w") as _f:
+        json.dump({"orders": [], "conversations": {"A": [], "B": []}, "conv_meta": {}}, _f)
+    _ev1, _ev2 = _th.Event(), _th.Event()
+    def _worker_a():
+        st = main.load_state()
+        _ev1.set(); _ev2.wait(5)                 # B guarda primero
+        st["conversations"]["A"].append({"role": "user", "content": "de A"})
+        main.get_conv_meta(st, "A")["x"] = 1
+        main.save_state(st)
+    def _worker_b():
+        _ev1.wait(5)
+        st = main.load_state()
+        st["conversations"]["B"].append({"role": "user", "content": "de B"})
+        main.save_state(st)
+        _ev2.set()
+    _ta, _tb = _th.Thread(target=_worker_a), _th.Thread(target=_worker_b)
+    _ta.start(); _tb.start(); _ta.join(10); _tb.join(10)
+    _final = json.load(open(main.STATE_FILE))
+    check("estado: dos hilos guardan números distintos y no se pisan",
+          [m["content"] for m in _final["conversations"]["A"]] == ["de A"]
+          and [m["content"] for m in _final["conversations"]["B"]] == ["de B"]
+          and _final["conv_meta"].get("A", {}).get("x") == 1, str(_final)[:200])
+    _st = main.load_state()
+    _st["conversations"].pop("B")
+    main.save_state(_st)
+    check("estado: borrar una conversación también se guarda",
+          "B" not in json.load(open(main.STATE_FILE))["conversations"])
+    check("estado: un dict que no vino de load_state se guarda entero",
+          (main.save_state({"orders": [1], "conversations": {}, "conv_meta": {}}) or True)
+          and json.load(open(main.STATE_FILE))["orders"] == [1])
+finally:
+    main.STATE_FILE = _orig_sf
+
+# -- b) un mensaje a la vez por número; números distintos en paralelo
+_orig_o = {k: getattr(main, k) for k in ("_orchestrate_one", "is_trusted_number",
+                                         "_release_memory")}
+_spans = []
+def _slow_one(msg):
+    t0 = _time.time(); _time.sleep(0.25)
+    _spans.append((msg["from"], msg["text"]["body"], t0, _time.time()))
+main._orchestrate_one = _slow_one
+main.is_trusted_number = lambda p: True
+main._release_memory = lambda: None
+try:
+    _msgs = [{"from": "50499990001", "type": "text", "text": {"body": "uno"}},
+             {"from": "50499990001", "type": "text", "text": {"body": "dos"}},
+             {"from": "50499990002", "type": "text", "text": {"body": "otro"}}]
+    _ths = [_th.Thread(target=main.orchestrate, args=(m,)) for m in _msgs]
+    for _t in _ths:
+        _t.start(); _time.sleep(0.03)
+    for _t in _ths:
+        _t.join(10)
+    _same = sorted([x for x in _spans if x[0] == "50499990001"], key=lambda x: x[2])
+    _other = [x for x in _spans if x[0] == "50499990002"][0]
+    check("fila: dos mensajes del MISMO número no se procesan a la vez",
+          len(_same) == 2 and _same[1][2] >= _same[0][3] - 0.01, str(_same))
+    check("fila: se respeta el orden de llegada",
+          [x[1] for x in _same] == ["uno", "dos"])
+    check("fila: otro número NO espera (corre en paralelo)",
+          _other[2] < _same[0][3])
+    check("fila: no quedan pendientes ni candados colgados",
+          not main._PHONE_PENDING and not main._phone_lock("50499990001").locked())
+finally:
+    for _k, _v in _orig_o.items():
+        setattr(main, _k, _v)
+
+# -- c) mensajes seguidos de Daniel → un solo turno; clientes no se tocan
+_b = [{"from": main.DANIEL_PHONE_2, "from_name": "Sumin", "type": "text",
+       "text": {"body": "cotizame 2 boquillas P80 de 1.3"}},
+      {"from": main.DANIEL_PHONE_2, "from_name": "Sumin", "type": "text",
+       "text": {"body": "a nombre de sirel"}}]
+_m = main._coalesce_messages(main.DANIEL_PHONE_2, [dict(x) for x in _b])
+check("juntar: dos textos seguidos de Daniel → un mensaje con ambos, en orden",
+      len(_m) == 1 and _m[0]["text"]["body"]
+      == "cotizame 2 boquillas P80 de 1.3\na nombre de sirel")
+_m = main._coalesce_messages("50488887777", [dict(x, **{"from": "50488887777"}) for x in _b])
+check("juntar: los mensajes de clientes NO se juntan", len(_m) == 2)
+_mix = [dict(_b[0]), {"from": main.DANIEL_PHONE_2, "type": "interactive",
+                      "interactive": {"type": "list_reply"}}, dict(_b[1])]
+_m = main._coalesce_messages(main.DANIEL_PHONE_2, _mix)
+check("juntar: un toque de menú en medio no se mezcla con los textos",
+      [x["type"] for x in _m] == ["text", "interactive", "text"])
+
+# -- d) llegó otro mensaje mientras pensaba → se reprocesa todo junto
+_orig_d = {k: getattr(main, k) for k in ("_agent_run", "wa_send", "load_state", "save_state",
+                                         "forward_to_console", "is_conversation_paused",
+                                         "_release_memory", "_brain_chain")}
+_state_d = {"orders": [], "conversations": {}, "conv_meta": {}}
+_sent_d, _runs_d = [], []
+def _fake_run(model, system, tools, msgs, ctx):
+    _runs_d.append(msgs[-1]["content"])
+    if len(_runs_d) == 1:      # mientras "piensa" llega el segundo mensaje
+        with main._PHONE_MUTEX:
+            main._PHONE_PENDING.setdefault(main.DANIEL_PHONE_2, []).append(
+                {"from": main.DANIEL_PHONE_2, "from_name": "Sumin", "type": "text",
+                 "text": {"body": "a nombre de sirel"}})
+        return "¿A nombre de quién?"
+    return "Listo."
+main._agent_run = _fake_run
+main._brain_chain = lambda models: ["modelo-x"]
+main.wa_send = lambda to, body: _sent_d.append(body)
+main.load_state = lambda: _state_d
+main.save_state = lambda st: None
+main.forward_to_console = lambda *a, **k: None
+main.is_conversation_paused = lambda p: False
+main._release_memory = lambda: None
+main._TEST_STATE.capture = []
+try:
+    main.orchestrate({"from": main.DANIEL_PHONE_2, "from_name": "Sumin", "type": "text",
+                      "text": {"body": "mandame precio de la boquilla P80 de 1.3"}})
+    check("reproceso: la pregunta intermedia NO se manda; sale una sola respuesta",
+          _sent_d == ["Listo."], str(_sent_d))
+    check("reproceso: el segundo turno ve los dos mensajes juntos",
+          len(_runs_d) == 2 and _runs_d[1]
+          == "mandame precio de la boquilla P80 de 1.3\na nombre de sirel", str(_runs_d))
+    _h = _state_d["conversations"].get(main.DANIEL_PHONE_2, [])
+    check("reproceso: queda UN solo intercambio en el historial",
+          len(_h) == 2 and "sirel" in _h[0]["content"])
+finally:
+    for _k, _v in _orig_d.items():
+        setattr(main, _k, _v)
+    main._TEST_STATE.capture = None
+    main._PHONE_PENDING.clear(); main._PHONE_REQUEUES.clear()
+
+# -- e) contexto por episodios
+_hist = [{"role": r, "content": f"m{i}"} for i, r in
+         enumerate(["user", "assistant"] * 7)]
+_now = _dt.now()
+_meta = {"agent_ctx_n": 6, "agent_last_at": _now.isoformat(), "agent_last_stored": "m13"}
+check("contexto: episodio en curso → solo sus mensajes",
+      main._agent_ctx_window(_meta, _hist, "y el 7018?")[0] == 6)
+_meta_q = dict(_meta, agent_ctx_n=2)
+check("contexto: después de crear una cotización queda solo el último intercambio",
+      main._agent_ctx_window(_meta_q, _hist, "consumidor final")[0] == 2
+      and [m["content"] for m in main._agent_history_msgs(_hist, "consumidor final", 2)]
+      == ["m12", "m13", "consumidor final"])
+_meta_idle = dict(_meta, agent_last_at=(_now - _td(minutes=50)).isoformat())
+check("contexto: 50 min sin hablar → solo el último intercambio",
+      main._agent_ctx_window(_meta_idle, _hist, "Juan Pérez")[0] == 2)
+_meta_old = dict(_meta, agent_last_at=(_now - _td(hours=6)).isoformat())
+check("contexto: 6 horas después → empieza en limpio",
+      main._agent_ctx_window(_meta_old, _hist, "cotizame 10 libras de 6011")[0] == 0
+      and main._agent_history_msgs(_hist, "hola", 0) == [{"role": "user", "content": "hola"}])
+check("contexto: 'olvida todo lo demás' → en limpio",
+      main._agent_ctx_window(_meta, _hist, "Ok, olvida todo lo demás, sólo una cotización.")[0] == 0)
+check("contexto: 'una cotización para otro cliente' → en limpio",
+      main._agent_ctx_window(_meta, _hist, "Ok, ahora una cotización para otro cliente, "
+                                           "me vas a cotizar dos rollos")[0] == 0)
+check("contexto: 'lo del otro cliente… eso ya olvídalo' NO borra el pedido en curso",
+      main._agent_ctx_window(_meta, _hist, "Si, pesa menos de 5 libras, lo del otro cliente "
+                                           "de flujómetro eso ya olvídalo")[0] == 6)
+_hist2 = _hist + [{"role": "user", "content": "costo del 6011"},
+                  {"role": "assistant", "content": "🔒 costo…"}]
+check("contexto: un 'cotizame…' completo y sin referencias a lo anterior → en limpio",
+      main._agent_ctx_window(_meta, _hist, "Cotizame dos boquillas de 1.3 para P80 y dos de 1.5 "
+                                           "y cuatro electrodos con envío a Tocoa")[0] == 0)
+check("contexto: 'cotización de 700 libras de esta varilla' SÍ conserva lo anterior",
+      main._agent_ctx_window(_meta, _hist, "Mandame cotización de 700 libras de esta varilla "
+                                           "a nombre de Maldives")[0] == 6
+      and main._agent_ctx_window(_meta, _hist, "cotización de 100 libras porfa")[0] == 6
+      and main._agent_ctx_window(_meta, _hist, "Mandarme cotización de estos dos, porfa, y a "
+                                               "nombre de Eduardo Madrid.")[0] == 6)
+check("contexto: 'cotizala a nombre de…' o solo el cliente (sin productos) conserva lo anterior",
+      main._agent_ctx_window(_meta, _hist, "cotizala a nombre de Roy David Gutiérrez Barahona "
+                                           "por favor, 2 de cada una")[0] == 6
+      and main._agent_ctx_window(_meta, _hist, "Hacé la cotización a nombre de Inversiones y "
+                                               "Servicios Múltiples Castellanos RTN 05101987004259")[0] == 6)
+check("contexto: lo que otro flujo agregó después (costos) también cuenta",
+      main._agent_ctx_window(_meta, _hist2, "y el otro?")[0] == 8)
+check("contexto: chat sin marca previa → hasta 14 mensajes (como antes)",
+      main._agent_ctx_window({}, _hist, "hola")[0] == 14)
+check("contexto: la regla de pedidos independientes está en el prompt del agente",
+      "Cada pedido de cotización es INDEPENDIENTE" in main._AGENT_SYSTEM
+      and "cambiar_cliente_cotizacion" in main._AGENT_SYSTEM)
+
+# -- f) cambiar el cliente de la última cotización sin duplicarla
+_orig_c = {k: getattr(main, k) for k in ("zoho_update_estimate", "zoho_get_or_create_customer",
+                                         "zoho_get_estimate_pdf", "wa_send", "save_state",
+                                         "_authorize_pricebook")}
+_upd_calls, _sent_c = [], []
+main.zoho_update_estimate = lambda eid, cid, lines, salesperson_id="": (
+    _upd_calls.append((eid, cid, len(lines), salesperson_id)) or {"total": 379.5})
+main.zoho_get_or_create_customer = lambda name, phone: "CF-1"
+main.zoho_get_estimate_pdf = lambda eid: None
+main.wa_send = lambda to, body: _sent_c.append(body)
+main.save_state = lambda st: None
+main._authorize_pricebook = lambda phone, name: (name, False, "")
+try:
+    _st_c = {"orders": [], "conversations": {}, "conv_meta": {}}
+    _meta_c = main.get_conv_meta(_st_c, main.DANIEL_PHONE_2)
+    _ctx_c = {"from_number": main.DANIEL_PHONE_2, "state": _st_c, "notes": []}
+    _r = main._dispatch_agent_tool("cambiar_cliente_cotizacion", {"cliente": "Consumidor Final"},
+                                   main.DANIEL_PHONE_2, _ctx_c)
+    check("cambiar cliente: sin cotización reciente → error claro, nada se toca",
+          "error" in _r and not _upd_calls)
+    _meta_c["agent_last_quote"] = {
+        "estimate_id": "E9", "estimate_number": "EST-007619", "customer_id": "SIREL",
+        "customer_name": "Sirel", "total": 379.5, "at": _dt.now().isoformat(),
+        "line_items": [{"item_id": "t1", "name": "P80 TIP 1.0 mm", "quantity": 1,
+                        "rate": 85.0, "unit": "UND"}]}
+    _r = main._dispatch_agent_tool("cambiar_cliente_cotizacion", {"cliente": "Consumidor Final"},
+                                   main.DANIEL_PHONE_2, _ctx_c)
+    check("cambiar cliente: actualiza LA MISMA cotización con el cliente nuevo y el vendedor",
+          _r.get("ok") and _upd_calls == [("E9", "CF-1", 1, "5751229000000603024")],
+          str(_upd_calls))
+    check("cambiar cliente: queda anotado y la referencia actualizada",
+          _ctx_c.get("quote_changed") and "EST-007619" in _ctx_c["notes"][0]
+          and _meta_c["agent_last_quote"]["customer_name"] == "Consumidor Final"
+          and any("EST-007619" in b for b in _sent_c))
+    _r = main._dispatch_agent_tool("cambiar_cliente_cotizacion",
+                                   {"cliente": "X", "estimate_number": "7125"},
+                                   main.DANIEL_PHONE_2, _ctx_c)
+    check("cambiar cliente: otro número de cotización → no toca la última",
+          "error" in _r and len(_upd_calls) == 1)
+    _r = main._dispatch_agent_tool("cambiar_cliente_cotizacion", {"cliente": "X"},
+                                   "50488887777", {"from_number": "50488887777"})
+    check("cambiar cliente: un número de cliente NO puede usarla", "error" in _r)
+finally:
+    for _k, _v in _orig_c.items():
+        setattr(main, _k, _v)
+
+# -- g) corrección de item conserva diámetro / peso
+check("corrección: 'e71t-gs de 2 libras' sobre el de 0.035 de 10 lbs conserva 0.035",
+      main._carry_item_specs("2 rollos de e71t-gs de 2 libras",
+                             'MICROALAMBRE E71T-GS 0.035"(0.9mm) 10 LBS A.A.')
+      == "2 rollos de e71t-gs de 2 libras 0.035")
+check("corrección: 'er70s-6 de 0.045' sobre el de 33 lbs conserva el peso",
+      main._carry_item_specs("er70s-6 de 0.045", "MICROALAMBRE ER70S-6 0.035 33 LBS A.A.")
+      == "er70s-6 de 0.045 33 LBS")
+check("corrección: electrodo por otro electrodo conserva el diámetro",
+      main._carry_item_specs("7018", "ELECTRODO 6011 1/8 A.A.") == "7018 1/8")
+check("corrección: si ya trae diámetro y peso no se toca",
+      main._carry_item_specs("e71t-gs 0.030 de 2 libras",
+                             'MICROALAMBRE E71T-GS 0.035"(0.9mm) 10 LBS A.A.')
+      == "e71t-gs 0.030 de 2 libras")
+check("corrección: producto de otro tipo → no arrastra nada",
+      main._carry_item_specs("vidrio #12", "BOQUILLA PARA MIG SPOOLGUN 0.035 28mm")
+      == "vidrio #12")
+
+# -- h) flete y transcripción
+_row, _c = main._expreco_match_destino("Danlí, El Paraíso", "SAN PEDRO SULA")
+check("flete: 'Danlí, El Paraíso' → Danlí (ciudad, no el departamento)",
+      bool(_row) and _row["destino"] == "DANLI", str((_row or {}).get("destino")) + str(_c))
+_row, _c = main._expreco_match_destino("envío a El Paraíso", "SAN PEDRO SULA")
+check("flete: 'El Paraíso' solo → El Paraíso", bool(_row) and _row["destino"] == "EL PARAISO")
+_row, _c = main._expreco_match_destino("El Paraíso Copán", "SAN PEDRO SULA")
+check("flete: 'El Paraíso, Copán' sigue siendo El Paraíso Copán",
+      bool(_row) and _row["destino"] == "EL PARAISO COPAN", str((_row or {}).get("destino")))
+check("transcripción: 'Daniel Paraíso' → Danlí, El Paraíso",
+      "Danlí, El Paraíso" in main._clean_transcript("con envío hacia Daniel Paraíso a nombre de Antonio"))
+check("transcripción: 'Spulgun 150' / 'Spoolcon 150' → Spoolgun",
+      "Spoolgun 150" in main._clean_transcript("dos boquillas de Spulgun 150 de 0.9")
+      and "Spoolgun 150" in main._clean_transcript("20 boquillas de la Spoolcon 150"))
+check("transcripción: 'Antorcha Pio 80' → P80",
+      main._clean_transcript("¿Qué vale la Antorcha Pio 80?") == "¿Qué vale la Antorcha P80?")
+check("transcripción: 'Daniel' como nombre de cliente NO se toca",
+      main._clean_transcript("a nombre de Daniel Pérez") == "a nombre de Daniel Pérez")
+
+# -- i) costos con varias cosas → al agente
+_orig_k = {k: getattr(main, k) for k in ("extract_items_for_quote", "fetch_zoho_catalog",
+                                         "save_state", "wa_send", "match_product_to_catalog")}
+main.extract_items_for_quote = lambda q, h: ([], "")
+main.fetch_zoho_catalog = lambda: [{"item_id": "x", "item_name": "PORTA ELECTRODO 600 Amps"}]
+main.save_state = lambda st: None
+_sent_k = []
+main.wa_send = lambda to, body: _sent_k.append(body)
+try:
+    _st_k = {"orders": [], "conversations": {}, "conv_meta": {}}
+    _r = main.cost_agent(main.DANIEL_PHONE, "El costo de portaelectrodos 600 amps, el orange "
+                         "y el costo de compra también del ancla sólida.", _st_k)
+    check("costos: pregunta con varios productos que el extractor no separó → la toma el agente",
+          _r is False and not _sent_k
+          and "cost_mode_at" not in main.get_conv_meta(_st_k, main.DANIEL_PHONE))
+finally:
+    for _k, _v in _orig_k.items():
+        setattr(main, _k, _v)
+
+# -- j) memoria: cliente HTTP compartido y prompt de clientes
+check("memoria: httpx.get/post salen por UN cliente compartido",
+      isinstance(main._HTTP_CLIENT, main._httpx_real.Client)
+      and main.httpx.Timeout is main._httpx_real.Timeout
+      and main.httpx.HTTPError is main._httpx_real.HTTPError)
+_seen = []
+_orig_req = main._HTTP_CLIENT.get
+main._HTTP_CLIENT.get = lambda url, **kw: _seen.append((url, kw)) or "resp"
+try:
+    check("memoria: main.httpx.get delega en el cliente compartido con sus argumentos",
+          main.httpx.get("https://x.test/a", params={"q": 1}, timeout=7) == "resp"
+          and _seen == [("https://x.test/a", {"params": {"q": 1}, "timeout": 7})])
+finally:
+    main._HTTP_CLIENT.get = _orig_req
+check("memoria: _release_memory no revienta", main._release_memory() is None)
+_sys_p = main._build_sumin_system("ocupo los consumibles de mi cortadora de plasma", [])
+check("clientes: la regla de NO revelar el modelo de antorcha entra al hablar de plasma",
+      "NO REVELAR EL MODELO DE ANTORCHA" in _sys_p and "foto del\n    difusor" in main.SUMIN_SYSTEM)
 
 
 # ─── Resumen final ─────────────────────────────────────────────────────────
