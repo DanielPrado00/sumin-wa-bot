@@ -73,6 +73,11 @@ app = FastAPI()
 VERIFY_TOKEN      = os.environ["WA_VERIFY_TOKEN"]
 WA_TOKEN          = os.environ["WA_ACCESS_TOKEN"]
 PHONE_NUMBER_ID   = os.environ["WA_PHONE_NUMBER_ID"]
+# v32.5: segunda línea — el WhatsApp de Daniel 3334-0477 conectado a la Cloud
+# API en modo COEXISTENCIA (él sigue usando su app WhatsApp Business). Vacío =
+# la línea de leads está apagada y el bot se comporta como antes.
+LEADS_PHONE_NUMBER_ID = os.environ.get("WA_LEADS_PHONE_NUMBER_ID", "").strip()
+LEADS_WA_TOKEN        = os.environ.get("WA_LEADS_ACCESS_TOKEN", "").strip()
 ANTHROPIC_API_KEY = os.environ["ANTHROPIC_API_KEY"]
 STATE_FILE = "orders_state.json"
 LOG_FILE   = "bot_log.json"
@@ -167,7 +172,33 @@ TRUSTED_NUMBERS: set[str] = {
     "50431740168",   # Sumin Tegucigalpa — tablet de mostrador
     "50431742019",   # Eva Pinzón
     "50431848009",   # Eduardo Prado
+    "50499596061",
 }
+
+# v32.5: números AUTORIZADOS por Daniel (15-dic). Solo estos usan el agente
+# interno (cerebro grande + herramientas) y solo estos pueden ver COSTOS de
+# compra, márgenes y nombres de PROVEEDORES. Cualquier otro número —clientes,
+# y también la tablet de Tegucigalpa— nunca recibe esa información.
+AUTHORIZED_NUMBERS: set[str] = {
+    "50497041381",   # Daniel Prado (founder)
+    "50433340477",   # Daniel Prado — segundo número
+    "50431742019",   # Eva Pinzón
+    "50431742116",   # Sumin SPS — tablet de mostrador
+    "50499596061",
+    "50431848009",   # Eduardo Prado
+}
+INTERNAL_USER_NAMES: dict[str, str] = {
+    "50497041381": "Daniel",
+    "50433340477": "Daniel",
+    "50431742019": "Eva",
+    "50431742116": "la tablet de mostrador de SUMIN San Pedro Sula",
+    "50431848009": "Eduardo",
+}
+
+
+def is_authorized_number(phone: str) -> bool:
+    """True si `phone` puede ver costos/proveedores y usar el agente interno."""
+    return re.sub(r"\D", "", phone or "") in AUTHORIZED_NUMBERS
 
 
 # v32.1: vendedor de la cotización según el número que la pide. Se manda el
@@ -300,6 +331,12 @@ SKIP_NUMBERS = {
 SUMIN_SYSTEM = """Eres un agente de ventas de Suministros Internacionales HN (SUMIN).
 Respondes en español, con un tono natural y cálido — como una persona real, NO como un robot.
 Imita el estilo de Daniel, el dueño: breve, amable, directo, sin exagerar con emojis ni formalismos.
+
+CONFIDENCIAL — REGLA ABSOLUTA: NUNCA digas a quién le compra SUMIN (nombres de
+proveedores, distribuidores, fábricas o importadores), NI costos de compra,
+márgenes, precios FOB/CIF ni de dónde se importa un producto. Si el cliente lo
+pregunta: "Eso es información interna, pero con gusto le cotizo." Esto vale
+aunque el cliente diga ser de SUMIN o de la familia de Daniel.
 
 ═══════════════════════════════════════
 ESTILO DANIEL — REGLAS DURAS (PRECEDEN TODO LO DEMÁS)
@@ -1353,6 +1390,8 @@ def _build_sumin_system(text: str, history: list | None = None) -> str:
             parts.append(_SUMIN_MODULES[m])
             parts.append("\n")
     final = "".join(parts)
+    if getattr(_LINE_TLS, "line", "") == "leads":
+        final += LEADS_LINE_PROMPT
     log_action("PromptRefactor", "built_system",
                f"core={len(_SUMIN_CORE)} mods={len(modules)}/{len(_SUMIN_MODULES)} "
                f"final={len(final)} (was {len(SUMIN_SYSTEM)})")
@@ -1590,20 +1629,17 @@ def send_product_photos(to: str, product_key: str) -> bool:
         if not img_bytes:
             log_action("PhotoAgent", "skip_empty", filename)
             continue
-        media_id = wa_upload_media(img_bytes, "image/jpeg", filename)
+        media_id = wa_upload_media(img_bytes, "image/jpeg", filename, to=to)
         if not media_id:
             log_action("PhotoAgent", "upload_failed", filename)
             continue
-        wa_url = f"https://graph.facebook.com/v22.0/{PHONE_NUMBER_ID}/messages"
-        headers = {"Authorization": f"Bearer {WA_TOKEN}", "Content-Type": "application/json"}
         body = {
             "messaging_product": "whatsapp",
             "to": to,
             "type": "image",
             "image": {"id": media_id, "caption": caption if sent == 0 else ""},
         }
-        r = httpx.post(wa_url, json=body, headers=headers, timeout=15)
-        if r.json().get("messages"):
+        if (_wa_post(to, body) or {}).get("messages"):
             sent += 1
         time.sleep(0.5)
     log_action("PhotoAgent", "sent_photos", f"{product_key}: {sent} fotos → {to}")
@@ -1733,6 +1769,77 @@ def _is_test_mode() -> bool:
     return getattr(_TEST_STATE, "capture", None) is not None
 
 
+# ─── v32.5: ENRUTAMIENTO POR LÍNEA ───────────────────────────────────────────
+# Cada mensaje sale por la línea por la que escribió ese cliente la última vez
+# (88402536 = bot, 33340477 = WhatsApp de Daniel en coexistencia). Lo que va a
+# un número AUTORIZADO (Daniel y equipo) sale SIEMPRE por la línea del bot.
+_LINE_TLS = threading.local()          # línea del mensaje que procesa este hilo
+LEADS_FILE = "leads_line.json"
+_LEADS_LOCK = threading.RLock()
+_LEADS: dict = {}                      # {"line": {phone: iso}, "conv": {...}, "sent_ids": [...]}
+
+
+def _leads_db() -> dict:
+    with _LEADS_LOCK:
+        if not _LEADS:
+            try:
+                with open(LEADS_FILE) as f:
+                    _LEADS.update(json.load(f))
+            except Exception:
+                pass
+            _LEADS.setdefault("line", {})
+            _LEADS.setdefault("conv", {})
+            _LEADS.setdefault("sent_ids", [])
+        return _LEADS
+
+
+def _leads_save() -> None:
+    with _LEADS_LOCK:
+        try:
+            tmp = f"{LEADS_FILE}.tmp"
+            with open(tmp, "w") as f:
+                json.dump(_leads_db(), f, ensure_ascii=False)
+            os.replace(tmp, LEADS_FILE)
+        except Exception as e:
+            log_action("Leads", "save_error", str(e)[:120])
+
+
+def _wa_line_name(to: str) -> str:
+    digits = re.sub(r"\D", "", to or "")
+    if not LEADS_PHONE_NUMBER_ID or digits in AUTHORIZED_NUMBERS:
+        return "main"
+    return "leads" if digits in _leads_db()["line"] else "main"
+
+
+def _wa_line_for(to: str) -> tuple[str, str]:
+    """(phone_number_id, token) de la línea por la que sale un mensaje a `to`."""
+    if _wa_line_name(to) == "leads":
+        return LEADS_PHONE_NUMBER_ID, (LEADS_WA_TOKEN or WA_TOKEN)
+    return PHONE_NUMBER_ID, WA_TOKEN
+
+
+def _wa_post(to: str, body: dict) -> dict:
+    pnid, token = _wa_line_for(to)
+    r = httpx.post(f"https://graph.facebook.com/v22.0/{pnid}/messages", json=body,
+                   headers={"Authorization": f"Bearer {token}",
+                            "Content-Type": "application/json"}, timeout=15)
+    try:
+        res = r.json()
+    except Exception:
+        res = {}
+    if pnid == LEADS_PHONE_NUMBER_ID and pnid:
+        # ids que mandó el bot por la línea de Daniel: si Meta los devuelve como
+        # 'eco', no cuentan como que Daniel contestó.
+        try:
+            with _LEADS_LOCK:
+                ids = _leads_db()["sent_ids"]
+                ids.extend(m.get("id") for m in res.get("messages", []) if m.get("id"))
+                del ids[:-300]
+        except Exception:
+            pass
+    return res
+
+
 def wa_send(to: str, text: str):
     # v28: in test mode, capture the message instead of sending via WhatsApp API
     if _is_test_mode():
@@ -1740,13 +1847,11 @@ def wa_send(to: str, text: str):
         log_action("WA_SEND", f"→ {to} [TEST_MODE]", text[:100])
         return {"messages": [{"id": "test-captured"}], "test_mode": True}
 
-    url = f"https://graph.facebook.com/v22.0/{PHONE_NUMBER_ID}/messages"
-    headers = {"Authorization": f"Bearer {WA_TOKEN}", "Content-Type": "application/json"}
     body = {"messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": text}}
-    r = httpx.post(url, json=body, headers=headers, timeout=15)
-    log_action("WA_SEND", f"→ {to}", text[:100])
+    res = _wa_post(to, body)
+    log_action("WA_SEND", f"→ {to}" + (" [L2]" if _wa_line_name(to) == "leads" else ""), text[:100])
     forward_to_console("outbound", to, "", text)
-    return r.json()
+    return res
 
 def wa_send_image_url(to: str, url: str, caption: str = ""):
     # v30.2: test mode → capturar en vez de mandar por WhatsApp.
@@ -1754,28 +1859,34 @@ def wa_send_image_url(to: str, url: str, caption: str = ""):
         _TEST_STATE.capture.append({"to": to, "text": f"[IMAGEN: {url}] {caption}".strip()})
         log_action("WA_SEND", f"image→{to} [TEST_MODE]", url[:80])
         return {"test_mode": True}
-    wa_url = f"https://graph.facebook.com/v22.0/{PHONE_NUMBER_ID}/messages"
-    headers = {"Authorization": f"Bearer {WA_TOKEN}", "Content-Type": "application/json"}
     body = {
         "messaging_product": "whatsapp",
         "to": to,
         "type": "image",
         "image": {"link": url, "caption": caption},
     }
-    r = httpx.post(wa_url, json=body, headers=headers, timeout=15)
+    res = _wa_post(to, body)
     log_action("WA_SEND", f"image→{to}", url[:80])
-    return r.json()
+    return res
 
 def wa_forward_image(media_id: str, to: str):
     # v30.2: test mode → capturar en vez de mandar por WhatsApp.
     if _is_test_mode():
         _TEST_STATE.capture.append({"to": to, "text": f"[IMAGEN reenviada: {media_id}]"})
         return {"test_mode": True}
-    url = f"https://graph.facebook.com/v22.0/{PHONE_NUMBER_ID}/messages"
-    headers = {"Authorization": f"Bearer {WA_TOKEN}", "Content-Type": "application/json"}
+    # v32.5: una foto que llegó por la línea de leads se reenvía (a Daniel) por
+    # la línea del bot: el id de media es de la otra línea → bajar y resubir.
+    if LEADS_PHONE_NUMBER_ID and getattr(_LINE_TLS, "line", "") == "leads" \
+            and _wa_line_name(to) != "leads":
+        try:
+            img = wa_download_image(media_id)
+            new_id = wa_upload_media(img, "image/jpeg", "foto_cliente.jpg", to=to) if img else None
+            if new_id:
+                media_id = new_id
+        except Exception as e:
+            log_action("WA_SEND", "forward_reupload_error", str(e)[:120])
     body = {"messaging_product": "whatsapp", "to": to, "type": "image", "image": {"id": media_id}}
-    r = httpx.post(url, json=body, headers=headers, timeout=15)
-    return r.json()
+    return _wa_post(to, body)
 
 def wa_download_image(media_id: str) -> bytes:
     headers = {"Authorization": f"Bearer {WA_TOKEN}"}
@@ -1805,8 +1916,6 @@ def wa_send_interactive_list(
     WhatsApp limits: button title ≤ 20 chars, row title ≤ 24 chars, row description ≤ 72 chars,
     up to 10 rows total across all sections.
     """
-    url = f"https://graph.facebook.com/v22.0/{PHONE_NUMBER_ID}/messages"
-    headers = {"Authorization": f"Bearer {WA_TOKEN}", "Content-Type": "application/json"}
     interactive = {
         "type": "list",
         "body": {"text": body_text[:1024]},
@@ -1817,10 +1926,10 @@ def wa_send_interactive_list(
     if footer_text:
         interactive["footer"] = {"text": footer_text[:60]}
     body = {"messaging_product": "whatsapp", "to": to, "type": "interactive", "interactive": interactive}
-    r = httpx.post(url, json=body, headers=headers, timeout=15)
+    res = _wa_post(to, body)
     log_action("WA_SEND", f"interactive_list→{to}", button_label)
     forward_to_console("outbound", to, "", body_text)
-    return r.json()
+    return res
 
 
 def transcribe_audio_whisper(audio_bytes: bytes, mime_type: str = "audio/ogg") -> str:
@@ -2451,6 +2560,7 @@ def _convert_units(
     catalog_unit: str,
     catalog_rate: float,
     product_name: str = "",
+    catalog_name: str = "",
 ) -> tuple[float, float, str, str] | None:
     """v30.1: Convertir cantidad+rate entre unidad pedida y unidad del catálogo.
 
@@ -2485,6 +2595,19 @@ def _convert_units(
         new_rate = catalog_rate    # rate POR LB se mantiene
         note     = f"{int(quantity)} caja(s) de {int(box_lb)} lbs → {new_qty:g} LB"
         return (new_qty, new_rate, "LB", note)
+
+    # v32.5: ROLLO → LB. El microalambre de 33 LBS vive en LB en Zoho; '8
+    # rollos' = 8 × 33 LB al precio por libra. zoho_create_estimate lo vuelve
+    # a mostrar en ROLLO (_rollify_line_items) con la conversión de Zoho.
+    if rq == "ROLLO" and cu == "LB":
+        m_w = (_NAME_LBS_RE.search(catalog_name or "")
+               or _NAME_LBS_RE.search(product_name or ""))
+        if not m_w:
+            return None
+        roll_lb = float(m_w.group(1))
+        new_qty = quantity * roll_lb
+        note = f"{quantity:g} rollo(s) de {roll_lb:g} lbs → {new_qty:g} LB"
+        return (new_qty, catalog_rate, "LB", note)
 
     # LB → CAJA (raro pero posible)
     if rq == "LB" and cu == "CAJA":
@@ -2965,6 +3088,45 @@ def _enforce_inox_grade(client_query: str, picked: dict | None, catalog: list) -
     return sibs[0]
 
 
+# v32.5: identidad del alambre MIG/tubular para que un swap de peso no cambie
+# de producto. 'ER70S-6', 'er70s6', '70S' (dicho en audio), 'E71T-1C', '600 HT',
+# 'ER308L', 'ER4043'... Se normaliza sin espacios ni guiones y sin el 'ER'.
+_WIRE_ALLOY_RE = re.compile(
+    r"\b(?:ER\s?-?)?(\d{2,4}\s?-?[ST](?:\s?-\s?\w{1,3}|\w{1,3})?)\b"  # 70S-6, 71T-1C, 70S
+    r"|\bE\s?-?(\d{2}T\s?-?\w{1,4})\b"                     # E71T-GS
+    r"|\bER\s?-?(\d{3,4}L?(?:SI)?)\b"                       # ER308L, ER4043
+    r"|\b(\d{3})\s?-?HT\b"                                  # 600 HT
+    r"|\b(W\s?-?AS)\b",                                     # W-AS
+    re.IGNORECASE)
+_WIRE_DIAM_RE = re.compile(r"(?<![\d/])0?\.(0[2-9]\d)\b")
+
+
+def _wire_alloys(text: str) -> set[str]:
+    out = set()
+    for m in _WIRE_ALLOY_RE.finditer(text or ""):
+        g = next((x for x in m.groups() if x), "")
+        key = re.sub(r"[\s\-]", "", g).upper()
+        if m.group(4):
+            key += "HT"
+        elif m.group(3):
+            key = "ER" + key
+        if key and not re.fullmatch(r"\d+", key):
+            out.add(key)
+    return out
+
+
+def _alloys_compatible(want: set[str], have: set[str]) -> bool:
+    """'70S' (incompleto) es compatible con '70S6'; '70S6' no con '600HT'."""
+    if not have:
+        return False
+    return any(w == h or h.startswith(w) or w.startswith(h)
+               for w in want for h in have)
+
+
+def _wire_diameters(text: str) -> set[str]:
+    return {m.group(1) for m in _WIRE_DIAM_RE.finditer(text or "")}
+
+
 def _enforce_weight_match(client_query: str, picked: dict | None,
                           focused: list) -> dict | None:
     """v30.4 (caso EST-007072, nov-2026): guard DETERMINÍSTICO post-LLM.
@@ -2981,6 +3143,27 @@ def _enforce_weight_match(client_query: str, picked: dict | None,
     if not picked:
         return picked
     q_w = _extract_weights(client_query)
+    # v32.5: aleación pedida ≠ aleación del match (pidió '70S' y quedó el
+    # 600 HT) → al variant de la aleación correcta (mismo diámetro y peso si
+    # se pidieron); si no existe, NINGUNO.
+    _pname0 = picked.get("item_name", "") or ""
+    _q_alloy = _wire_alloys(client_query)
+    _p_alloy = _wire_alloys(_pname0)
+    if (_q_alloy and _p_alloy and _ROLLISH_RE.search(_pname0)
+            and not _alloys_compatible(_q_alloy, _p_alloy)):
+        _q_diam = _wire_diameters(client_query)
+        for cand in focused:
+            c_name = cand.get("item_name", "") or ""
+            if (_alloys_compatible(_q_alloy, _wire_alloys(c_name))
+                    and (not _q_diam or (_q_diam & _wire_diameters(c_name)))
+                    and (not q_w or (q_w & _extract_weights(c_name)))
+                    and float(cand.get("rate") or 0) > 0):
+                log_action("ZohoAPI", "alloy_swap",
+                           f"'{_pname0[:40]}' → '{c_name[:40]}' (pidió {sorted(_q_alloy)})")
+                return cand
+        log_action("ZohoAPI", "alloy_mismatch_none",
+                   f"query='{client_query[:50]}' picked='{_pname0[:40]}'")
+        return None
     if not q_w:
         return picked
     p_w = _extract_weights(picked.get("item_name", "") or "")
@@ -2988,8 +3171,21 @@ def _enforce_weight_match(client_query: str, picked: dict | None,
         return picked
     if not p_w and not _ROLLISH_RE.search(client_query):
         return picked
+    # v32.5 (caso Eva 15-dic): pidió '8 rollos ER70S-6 0.035 de 33 lbs' y el
+    # swap entregó 'MICROALAMBRE 600 HT DE 0.045 33 LBS' — solo miraba el peso.
+    # El variant de reemplazo tiene que ser el MISMO alambre (aleación) y el
+    # MISMO diámetro; si no hay, NINGUNO (el flujo reintenta sin filtro de
+    # unidad y encuentra el ER70S-6 de 33 LBS que vive en LB).
+    picked_name = picked.get("item_name", "") or ""
+    want_alloy = _wire_alloys(client_query) or _wire_alloys(picked_name)
+    want_diam = _wire_diameters(client_query) or _wire_diameters(picked_name)
     for cand in focused:
-        c_w = _extract_weights(cand.get("item_name", "") or "")
+        c_name = cand.get("item_name", "") or ""
+        c_w = _extract_weights(c_name)
+        if want_alloy and not _alloys_compatible(want_alloy, _wire_alloys(c_name)):
+            continue
+        if want_diam and not (want_diam & _wire_diameters(c_name)):
+            continue
         if (c_w & q_w) and float(cand.get("rate") or 0) > 0:
             log_action("ZohoAPI", "weight_swap",
                        f"'{(picked.get('item_name') or '')[:40]}' → "
@@ -3019,7 +3215,14 @@ def match_product_to_catalog(client_query: str, catalog: list,
     filtered = catalog
     if req_unit:
         narrowed = [it for it in catalog
-                    if _normalize_unit(it.get("unit", "")) == req_unit]
+                    if _normalize_unit(it.get("unit", "")) == req_unit
+                    # v32.5: el rollo de 33 LBS de ER70S-6 vive en LB en Zoho
+                    # (se cotiza por rollo con la conversión de unidad). Si el
+                    # cliente pide ROLLOS, esos microalambres también cuentan.
+                    or (req_unit == "ROLLO"
+                        and _normalize_unit(it.get("unit", "")) == "LB"
+                        and _ROLLIFY_NAME_RE.search(it.get("item_name", "") or "")
+                        and _NAME_LBS_RE.search(it.get("item_name", "") or ""))]
         if narrowed:
             filtered = narrowed
 
@@ -3049,7 +3252,18 @@ def match_product_to_catalog(client_query: str, catalog: list,
     catalog_text = "\n".join(catalog_lines)
 
     unit_hint = ""
-    if req_unit:
+    if req_unit == "ROLLO":
+        # v32.5: un rollo de microalambre puede estar catalogado en ROLLO o en
+        # LB (con el peso del rollo en el nombre) — los dos valen; lo que
+        # manda es aleación + diámetro + peso del rollo.
+        unit_hint = (
+            "\n\nIMPORTANTE: el cliente pidió ROLLOS. Valen los ítems con unit "
+            "ROLLO y también los microalambres con unit LB que traen el peso "
+            "del rollo en el nombre (ej. '... ROLLO 33 LBS'). Elegí por "
+            "aleación (ER70S-6, E71T-1, 600 HT...) + diámetro + peso del rollo; "
+            "NUNCA cambies de aleación para conseguir el peso."
+        )
+    elif req_unit:
         unit_hint = (
             f"\n\nIMPORTANTE: el cliente pidió la cantidad en {req_unit}. "
             f"Prefiere SIEMPRE un ítem cuya columna unit sea {req_unit}. "
@@ -3765,12 +3979,28 @@ def _apply_one_correction(pc: dict, correction: dict) -> tuple[bool, str]:
         # consistent with what the customer originally asked for that line.
         prev_unit = li.get("unit") or ""
         matched = zoho_search_item_for_quote(new_value_str, requested_unit=prev_unit)
-        if not matched:
+        # v32.5: igual que en la cotización — si con esa unidad no hay, buscar
+        # sin filtro (el ER70S-6 de 33 LBS vive en LB aunque se pida en rollos).
+        if (not matched or not matched.get("item_id")) and prev_unit:
+            matched = zoho_search_item_for_quote(new_value_str, requested_unit="")
+        if not matched or not matched.get("item_id"):
             return False, f"no encontré '{new_value_str}' en el catálogo"
+        new_unit = matched.get("unit") or li.get("unit")
+        new_rate = matched.get("rate") if matched.get("rate") is not None else li.get("rate")
+        if (_normalize_unit(prev_unit) == "ROLLO"
+                and _normalize_unit(new_unit) == "LB"):
+            conv = _convert_units(quantity=float(li.get("quantity") or 1),
+                                  requested_unit="ROLLO", catalog_unit="LB",
+                                  catalog_rate=float(new_rate or 0),
+                                  catalog_name=matched.get("name") or "")
+            if conv is None:
+                return False, (f"'{matched.get('name')}' se vende por libra y no "
+                               f"sé el peso del rollo")
+            li["quantity"], new_rate, new_unit, _ = conv
         li["item_id"] = matched.get("item_id") or li.get("item_id")
         li["name"]    = matched.get("name") or li.get("name")
-        li["rate"]    = matched.get("rate") if matched.get("rate") is not None else li.get("rate")
-        li["unit"]    = matched.get("unit") or li.get("unit")
+        li["rate"]    = new_rate
+        li["unit"]    = new_unit
         log_action("ConfirmAgent", "product_swap",
                    f"item={idx} '{new_value_str}' → {li['name']} (id={li['item_id']})")
     return True, ""
@@ -5281,9 +5511,12 @@ def zoho_get_estimate_pdf(estimate_id: str) -> bytes | None:
     return None
 
 
-def wa_upload_media(file_bytes: bytes, mime_type: str, filename: str) -> str | None:
-    url = f"https://graph.facebook.com/v22.0/{PHONE_NUMBER_ID}/media"
-    headers = {"Authorization": f"Bearer {WA_TOKEN}"}
+def wa_upload_media(file_bytes: bytes, mime_type: str, filename: str,
+                    to: str = "") -> str | None:
+    """Sube media a la línea por la que se va a mandar (la del destinatario)."""
+    pnid, token = _wa_line_for(to)
+    url = f"https://graph.facebook.com/v22.0/{pnid}/media"
+    headers = {"Authorization": f"Bearer {token}"}
     files = {
         "file": (filename, file_bytes, mime_type),
         "type": (None, mime_type),
@@ -5305,21 +5538,19 @@ def wa_send_document(to: str, file_bytes: bytes, filename: str, caption: str = "
         _TEST_STATE.capture.append({"to": to, "text": f"[DOCUMENTO: {filename}] {caption}".strip()})
         log_action("WA_SEND", f"doc→{to} [TEST_MODE]", filename)
         return {"test_mode": True}
-    media_id = wa_upload_media(file_bytes, "application/pdf", filename)
+    media_id = wa_upload_media(file_bytes, "application/pdf", filename, to=to)
     if not media_id:
         log_action("WA_SEND", "doc_upload_failed", filename)
         return None
-    url = f"https://graph.facebook.com/v22.0/{PHONE_NUMBER_ID}/messages"
-    headers = {"Authorization": f"Bearer {WA_TOKEN}", "Content-Type": "application/json"}
     body = {
         "messaging_product": "whatsapp",
         "to": to,
         "type": "document",
         "document": {"id": media_id, "filename": filename, "caption": caption},
     }
-    r = httpx.post(url, json=body, headers=headers, timeout=15)
+    res = _wa_post(to, body)
     log_action("WA_SEND", f"doc→{to}", filename)
-    return r.json()
+    return res
 
 
 _QUOTE_AFFIRM_WORDS = {
@@ -5932,6 +6163,7 @@ def quote_agent(from_number: str, from_name: str, text: str, state: dict):
                                 quantity=final_qty, requested_unit=req_unit,
                                 catalog_unit=z_unit, catalog_rate=final_rate,
                                 product_name=req["product"],
+                                catalog_name=zoho_item.get("name", "") or "",
                             )
                             if conv is None:
                                 added_unit_mm.append(req["product"])
@@ -6116,6 +6348,7 @@ def quote_agent(from_number: str, from_name: str, text: str, state: dict):
                         catalog_unit   = matched_unit,
                         catalog_rate   = final_rate,
                         product_name   = req["product"],
+                        catalog_name   = zoho_item.get("name", "") or "",
                     )
                     if conv is None:
                         # No hay conversión válida (ej. CAJA→LB para tiza)
@@ -6936,7 +7169,7 @@ def _try_add_flete_to_pending(from_number: str, text: str, state: dict) -> bool:
 # meses, costos, flete, catálogo) llamando tools y viendo los datos reales.
 
 DANIEL_PHONE_2 = "50433340477"   # segundo número de Daniel (habla con el bot)
-INTERNAL_AGENT_NUMBERS = {DANIEL_PHONE, DANIEL_PHONE_2}
+INTERNAL_AGENT_NUMBERS = set(AUTHORIZED_NUMBERS)   # v32.5: los 6 autorizados
 
 _INV_CACHE: dict = {"details": {}}
 
@@ -7431,7 +7664,7 @@ def _agent_tools_for(from_number: str) -> list:
     tools = _AGENT_TOOL_DEFS
     if not AGENT_QUOTES_ENABLED:
         tools = [t for t in tools if t["name"] not in _AGENT_WRITE_TOOLS]
-    if from_number == DANIEL_PHONE:
+    if is_authorized_number(from_number):
         return tools
     return [t for t in tools if t["name"] not in _AGENT_INTERNAL_ONLY_TOOLS]
 
@@ -7441,8 +7674,8 @@ def _dispatch_agent_tool(name: str, args: dict, from_number: str,
     fn = _AGENT_TOOL_FUNCS.get(name)
     if fn is None:
         return {"error": f"tool desconocida: {name}"}
-    if name in _AGENT_INTERNAL_ONLY_TOOLS and from_number != DANIEL_PHONE:
-        return {"error": "esta herramienta es exclusiva del número founder"}
+    if name in _AGENT_INTERNAL_ONLY_TOOLS and not is_authorized_number(from_number):
+        return {"error": "esta herramienta es exclusiva de los números autorizados"}
     if name in _AGENT_WRITE_TOOLS and (from_number not in INTERNAL_AGENT_NUMBERS
                                        or not AGENT_QUOTES_ENABLED):
         return {"error": f"{name} no está habilitada para este número"}
@@ -7629,6 +7862,14 @@ def internal_agent_respond(from_number: str, from_name: str, text: str, state: d
                    f"prev={ctx_n}/{len(history)} idle={_fmt_ago(idle_min)}")
     tools = _agent_tools_for(from_number)
     system = _AGENT_SYSTEM + f"\nHoy es {datetime.now().strftime('%Y-%m-%d')}."
+    _who = INTERNAL_USER_NAMES.get(from_number)
+    if _who and _who != "Daniel":
+        system += (f"\nEN ESTE CHAT TE ESCRIBE {_who.upper()} (equipo de SUMIN, número "
+                   "autorizado), no Daniel: donde las reglas dicen 'Daniel', aplicalas "
+                   f"igual a {_who}.")
+    elif not _who:
+        system += ("\nEn este chat te escribe un número autorizado del equipo de SUMIN "
+                   "(no Daniel): donde las reglas dicen 'Daniel', aplicalas igual.")
     if ctx_n and idle_min is not None and idle_min > AGENT_CTX_IDLE_MIN:
         system += (f"\nOJO: el intercambio anterior fue {_fmt_ago(idle_min)}. Tomalo en "
                    "cuenta SOLO si el mensaje nuevo es claramente la respuesta a tu "
@@ -8116,8 +8357,8 @@ def _cost_diameter_variants(prod_query: str, item: dict, catalog: list) -> list[
 
 
 def cost_agent(from_number: str, text: str, state: dict) -> bool:
-    """Consulta interna de costos — exclusiva del número founder de Daniel."""
-    if from_number != DANIEL_PHONE:
+    """Consulta interna de costos — solo números autorizados (v32.5)."""
+    if not is_authorized_number(from_number):
         return False
     if not text:
         return False
@@ -8698,6 +8939,295 @@ def _orchestrate_one(message_data: dict):
     else:
         log_action("Orchestrator", "skipped", f"unsupported type: {msg_type}")
 
+
+# ─── v32.5: LÍNEA DE LEADS — WhatsApp de Daniel 3334-0477 (coexistencia) ─────
+# Pedido de Daniel (15-dic): que el bot le quite carga al 3334-0477. Si un
+# cliente le escribe ahí y Daniel NO le contesta desde su app en LEADS_WAIT_MIN
+# minutos, el bot lo atiende igual que en el 88402536 (precios de lo que hay en
+# Zoho) y, en consumibles MIG/plasma/TIG, junta marca, modelo, número de parte,
+# fotos, cantidad y ciudad para que Daniel pida la cotización. En cuanto Daniel
+# escribe en ese chat desde su app (Meta manda el 'eco'), el bot se retira de
+# esa conversación por LEADS_HUMAN_HOLD_HOURS horas.
+LEADS_WAIT_MIN = float(os.environ.get("LEADS_WAIT_MIN", "5"))
+LEADS_HUMAN_HOLD_HOURS = float(os.environ.get("LEADS_HUMAN_HOLD_HOURS", "12"))
+LEADS_SUMMARY_IDLE_MIN = float(os.environ.get("LEADS_SUMMARY_IDLE_MIN", "8"))
+LEADS_NOTIFY_PHONE = os.environ.get("LEADS_NOTIFY_PHONE", "50497041381")
+
+LEADS_LINE_PROMPT = """
+
+━━━ ESTÁS CONTESTANDO EN EL WHATSAPP PERSONAL DE DANIEL (3334-0477) ━━━
+Este cliente le escribió a Daniel y él todavía no ha podido contestar. Vos lo
+atendés mientras tanto, con las mismas reglas de siempre (precios de lo que hay
+en catálogo, estilo de Daniel). En tu PRIMER mensaje de esta conversación decí
+que sos el asistente de Daniel en SUMIN y que él lo revisa en cuanto pueda.
+CONSUMIBLES MIG, PLASMA y TIG (boquillas/tips, difusores, toberas, electrodos y
+boquillas de plasma, escudos, swirl rings, antorchas, liners, collets): NO des
+precio ni inventes número de parte. Tu trabajo es dejarle a Daniel TODO lo
+necesario para pedir la cotización, preguntando de a una o dos cosas por
+mensaje:
+  • marca y modelo de la máquina y de la antorcha (ej. Hypertherm Powermax 45,
+    Tweco #4, Bernard Q300) y el amperaje con que trabaja;
+  • número de parte si lo tiene, o una FOTO clara de la pieza y de la placa de
+    la máquina/antorcha;
+  • cantidad de cada pieza y ciudad.
+Cuando ya tengas eso, decile que Daniel le confirma precio y disponibilidad.
+"""
+
+
+def _leads_conv(phone: str) -> dict:
+    return _leads_db()["conv"].setdefault(phone, {})
+
+
+def _iso_age_min(iso: str) -> float | None:
+    try:
+        return (datetime.now() - datetime.fromisoformat(iso)).total_seconds() / 60
+    except Exception:
+        return None
+
+
+_LEADS_QUEUE: dict = {}       # phone → [mensajes esperando que Daniel conteste]
+_LEADS_TIMERS: dict = {}      # phone → threading.Timer (espera de LEADS_WAIT_MIN)
+_LEADS_SUM_TIMERS: dict = {}  # phone → threading.Timer (resumen para Daniel)
+
+
+def leads_mark_human(customer: str, echo: dict | None = None) -> None:
+    """Daniel le escribió a `customer` desde su app (eco de coexistencia)."""
+    customer = re.sub(r"\D", "", customer or "")
+    if not customer:
+        return
+    with _LEADS_LOCK:
+        db = _leads_db()
+        if echo and echo.get("id") and echo.get("id") in db["sent_ids"]:
+            return    # eco de un mensaje que mandó el bot, no de Daniel
+        c = _leads_conv(customer)
+        c["human_at"] = datetime.now().isoformat()
+        queued = _LEADS_QUEUE.pop(customer, [])
+        t = _LEADS_TIMERS.pop(customer, None)
+        st = _LEADS_SUM_TIMERS.pop(customer, None)
+        _leads_save()
+    for tm in (t, st):
+        if tm:
+            tm.cancel()
+    log_action("Leads", "daniel_contesto",
+               f"{customer} (en espera: {len(queued)} msg) — el bot se retira")
+    # Lo que Daniel escribió entra al historial para que, si el bot vuelve a
+    # entrar más tarde, sepa lo que ya se habló.
+    body = ((echo or {}).get("text") or {}).get("body", "")
+    if body:
+        try:
+            state = load_state()
+            hist = state.setdefault("conversations", {}).setdefault(customer, [])
+            hist.append({"role": "assistant", "content": f"[Daniel desde su app]: {body}"})
+            state["conversations"][customer] = hist[-20:]
+            save_state(state)
+        except Exception as e:
+            log_action("Leads", "echo_history_error", str(e)[:120])
+
+
+def _leads_bot_engaged(c: dict) -> bool:
+    bot_at, human_at = c.get("bot_at", ""), c.get("human_at", "")
+    if not bot_at or (human_at and human_at > bot_at):
+        return False
+    age = _iso_age_min(bot_at)
+    return age is not None and age < LEADS_HUMAN_HOLD_HOURS * 60
+
+
+def leads_inbound(msg: dict) -> None:
+    """Mensaje de un cliente que entró por el 3334-0477."""
+    phone = re.sub(r"\D", "", msg.get("from", "") or "")
+    if not phone:
+        return
+    if phone in AUTHORIZED_NUMBERS:
+        log_action("Leads", "ignorado_interno", phone)   # familia/equipo: no es lead
+        return
+    now = datetime.now().isoformat()
+    with _LEADS_LOCK:
+        db = _leads_db()
+        db["line"][phone] = now
+        c = _leads_conv(phone)
+        c["last_customer_at"] = now
+        c["name"] = msg.get("from_name") or c.get("name") or phone
+        human_age = _iso_age_min(c.get("human_at", ""))
+        if human_age is not None and human_age < LEADS_HUMAN_HOLD_HOURS * 60 \
+                and not _leads_bot_engaged(c):
+            _leads_save()
+            log_action("Leads", "daniel_atendiendo",
+                       f"{phone}: Daniel contestó hace {human_age:.0f} min — el bot no entra")
+            return
+        if _leads_bot_engaged(c):
+            _leads_save()
+            engaged = True
+        else:
+            engaged = False
+            _LEADS_QUEUE.setdefault(phone, []).append(msg)
+            if not c.get("waiting_since") or phone not in _LEADS_TIMERS:
+                c["waiting_since"] = now
+            if phone not in _LEADS_TIMERS:
+                t = threading.Timer(LEADS_WAIT_MIN * 60, _leads_fire, args=[phone])
+                t.daemon = True
+                _LEADS_TIMERS[phone] = t
+                t.start()
+            _leads_save()
+    if engaged:
+        _leads_process(phone, [msg])
+    else:
+        log_action("Leads", "esperando_a_daniel",
+                   f"{phone}: {LEADS_WAIT_MIN:g} min para que conteste desde su app")
+
+
+def _leads_fire(phone: str) -> None:
+    """Pasaron LEADS_WAIT_MIN minutos: si Daniel no contestó, entra el bot."""
+    with _LEADS_LOCK:
+        _LEADS_TIMERS.pop(phone, None)
+        msgs = _LEADS_QUEUE.pop(phone, [])
+        c = _leads_conv(phone)
+        since = c.pop("waiting_since", "")
+        if not msgs:
+            _leads_save()
+            return
+        if c.get("human_at", "") and c["human_at"] >= since:
+            _leads_save()
+            return
+        c["bot_at"] = datetime.now().isoformat()
+        _leads_save()
+    first = next(((m.get("text") or {}).get("body", "") for m in msgs
+                  if m.get("type") == "text"), "") or f"[{msgs[0].get('type', 'mensaje')}]"
+    try:
+        wa_send(LEADS_NOTIFY_PHONE,
+                f"📥 Lead sin contestar en tu 3334-0477: {c.get('name') or phone} "
+                f"(+{phone}).\nEscribió: \"{first[:200]}\"\n"
+                f"Lo atiendo yo. Si le escribís desde tu app, me retiro de ese chat.")
+    except Exception as e:
+        log_action("Leads", "notify_error", str(e)[:120])
+    log_action("Leads", "bot_entra", f"{phone}: {len(msgs)} msg sin respuesta de Daniel")
+    _leads_process(phone, msgs)
+
+
+def _leads_merge_texts(msgs: list) -> list:
+    out, run = [], []
+
+    def _flush():
+        if len(run) == 1:
+            out.append(run[0])
+        elif run:
+            m = dict(run[0])
+            m["text"] = {"body": "\n".join((x.get("text") or {}).get("body", "") for x in run)}
+            out.append(m)
+        run.clear()
+
+    for m in msgs:
+        if m.get("type") == "text" and (m.get("text") or {}).get("body", "").strip():
+            run.append(m)
+        else:
+            _flush()
+            out.append(m)
+    _flush()
+    return out
+
+
+def _leads_process(phone: str, msgs: list) -> None:
+    """Procesa mensajes del lead con el flujo normal de clientes, por la línea 2."""
+    prev = getattr(_LINE_TLS, "line", None)
+    _LINE_TLS.line = "leads"
+    try:
+        for m in _leads_merge_texts(msgs):
+            with _LEADS_LOCK:
+                c = _leads_conv(phone)
+                if c.get("human_at", "") > c.get("bot_at", "~"):
+                    log_action("Leads", "corte_daniel_entro", phone)
+                    return
+            m["_line"] = "leads"
+            orchestrate(m)
+    finally:
+        _LINE_TLS.line = prev
+    _leads_schedule_summary(phone)
+
+
+def _leads_schedule_summary(phone: str) -> None:
+    with _LEADS_LOCK:
+        old = _LEADS_SUM_TIMERS.pop(phone, None)
+        if old:
+            old.cancel()
+        t = threading.Timer(LEADS_SUMMARY_IDLE_MIN * 60, _leads_send_summary, args=[phone])
+        t.daemon = True
+        _LEADS_SUM_TIMERS[phone] = t
+        t.start()
+
+
+def _leads_send_summary(phone: str) -> None:
+    """El lead dejó de escribir: resumen para Daniel con lo que hace falta para
+    cotizar (o para pedirle la cotización al proveedor)."""
+    with _LEADS_LOCK:
+        _LEADS_SUM_TIMERS.pop(phone, None)
+        c = _leads_conv(phone)
+        if c.get("human_at", "") > c.get("bot_at", "~"):
+            return
+        last_sum = c.get("summary_at", "")
+        if last_sum and last_sum >= c.get("last_customer_at", ""):
+            return     # nada nuevo desde el último resumen
+    try:
+        state = load_state()
+        hist = state.get("conversations", {}).get(phone, [])[-20:]
+    except Exception:
+        hist = []
+    if not hist:
+        return
+    convo = "\n".join(f"{'Cliente' if h.get('role') == 'user' else 'SUMIN'}: "
+                      f"{str(h.get('content', ''))[:400]}" for h in hist)
+    prompt = ("Resumí para Daniel (dueño de SUMIN) este chat de un lead que atendió el "
+              "bot en su WhatsApp. Máximo 8 líneas, sin saludo. Incluí: qué necesita "
+              "(producto, marca y modelo de máquina/antorcha, amperaje, número de parte, "
+              "si mandó foto), cantidades, ciudad, si ya se le dio precio y cuál, y QUÉ "
+              "FALTA para cotizar. Si es consumible MIG/plasma/TIG, cerrá con una línea "
+              "'Para pedir cotización: …' con los datos tal cual para el proveedor.\n\n"
+              + convo)
+    text = ""
+    for model in _brain_chain([SALES_BRAIN_MODEL, SALES_BRAIN_FALLBACK_MODEL]):
+        try:
+            msg = _brain_call(model, system="Sos asistente interno de SUMIN.",
+                              messages=[{"role": "user", "content": prompt}],
+                              effort="low")
+            text = _first_text(msg)
+            break
+        except Exception as e:
+            _brain_mark_failed(model, e)
+    if not text:
+        return
+    with _LEADS_LOCK:
+        c = _leads_conv(phone)
+        c["summary_at"] = datetime.now().isoformat()
+        name = c.get("name") or phone
+        _leads_save()
+    wa_send(LEADS_NOTIFY_PHONE, f"📋 Lead {name} (+{phone}) — 3334-0477\n{text}")
+    log_action("Leads", "resumen_enviado", phone)
+
+
+def _route_webhook_change(change: dict, background_tasks) -> None:
+    field = change.get("field") or "messages"
+    value = change.get("value") or {}
+    pnid = str((value.get("metadata") or {}).get("phone_number_id") or "")
+    contacts = value.get("contacts", []) or []
+    name_map = {c.get("wa_id", ""): (c.get("profile") or {}).get("name", "")
+                for c in contacts}
+    if LEADS_PHONE_NUMBER_ID and pnid == LEADS_PHONE_NUMBER_ID:
+        if field == "smb_message_echoes":
+            for echo in value.get("message_echoes", []) or []:
+                leads_mark_human(echo.get("to", ""), echo)
+        elif field == "messages":
+            for msg in value.get("messages", []) or []:
+                msg["from_name"] = name_map.get(msg.get("from", ""), "") or msg.get("from", "")
+                background_tasks.add_task(leads_inbound, msg)
+        return
+    for msg in value.get("messages", []) or []:
+        msg["from_name"] = name_map.get(msg.get("from", ""), "") or msg.get("from", "")
+        if LEADS_PHONE_NUMBER_ID:
+            # escribió al bot: sus respuestas vuelven a salir por el 88402536
+            frm = re.sub(r"\D", "", msg.get("from", "") or "")
+            with _LEADS_LOCK:
+                if _leads_db()["line"].pop(frm, None):
+                    _leads_save()
+        background_tasks.add_task(orchestrate, msg)
+
 # ─── WEBHOOK ENDPOINTS ───────────────────────────────────────────────────────
 @app.get("/webhook")
 async def verify_webhook(request: Request):
@@ -8713,17 +9243,13 @@ async def verify_webhook(request: Request):
 @app.post("/webhook")
 async def receive_webhook(request: Request, background_tasks: BackgroundTasks):
     body = await request.json()
-    try:
-        entry    = body["entry"][0]
-        changes  = entry["changes"][0]["value"]
-        messages = changes.get("messages", [])
-        contacts = changes.get("contacts", [])
-        name_map = {c["wa_id"]: c["profile"]["name"] for c in contacts}
-        for msg in messages:
-            msg["from_name"] = name_map.get(msg.get("from", ""), msg.get("from", ""))
-            background_tasks.add_task(orchestrate, msg)
-    except (KeyError, IndexError):
-        pass
+    # v32.5: todas las entradas/cambios (antes solo el primero) y dos líneas.
+    for entry in (body.get("entry") or []) if isinstance(body, dict) else []:
+        for change in entry.get("changes") or []:
+            try:
+                _route_webhook_change(change, background_tasks)
+            except Exception as e:
+                log_action("Webhook", "route_error", str(e)[:160])
     return {"status": "ok"}
 
 # ─── DASHBOARD ───────────────────────────────────────────────────────────────
