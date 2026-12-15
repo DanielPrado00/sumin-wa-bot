@@ -534,8 +534,8 @@ _state_c = {"conversations": {}, "_meta": {}}
 main._TEST_STATE.capture = []
 
 # Gate de número: otro número con la palabra 'costo' NO dispara (ni toca red)
-check("otro número trusted (3334-0477) NO accede a costos",
-      main.cost_agent("50433340477", "cual es el costo del e71t-gs 10 lbs", _state_c) is False)
+check("v32.5: número trusted NO autorizado (tablet Tegucigalpa) NO accede a costos",
+      main.cost_agent("50431740168", "cual es el costo del e71t-gs 10 lbs", _state_c) is False)
 check("cliente random NO accede a costos",
       main.cost_agent("50412345678", "costo del 6011", _state_c) is False)
 check("Daniel SIN palabra de costo NO dispara (sigue flujo normal)",
@@ -656,20 +656,29 @@ check("sin exchange_rate/cargos → sin estimación (no inventa)",
 # ─── 13. Agente interno (v31.0) ─────────────────────────────────────────────
 section("13. Agente interno (v31.0)")
 
-check("números del agente: ambos de Daniel, nadie más",
-      main.INTERNAL_AGENT_NUMBERS == {"50497041381", "50433340477"})
+_AUTH6 = {"50497041381", "50433340477", "50431742019", "50431742116",
+          "50499596061", "50431848009"}
+check("v32.5: números del agente = los 6 autorizados por Daniel, nadie más",
+      main.INTERNAL_AGENT_NUMBERS == _AUTH6 and main.AUTHORIZED_NUMBERS == _AUTH6)
+check("v32.5: tablet de Tegucigalpa y clientes NO son autorizados",
+      not main.is_authorized_number("50431740168")
+      and not main.is_authorized_number("50412345678")
+      and main.is_authorized_number("+504 3174-2019"))
 _t_founder = {t["name"] for t in main._agent_tools_for("50497041381")}
 _t_second  = {t["name"] for t in main._agent_tools_for("50433340477")}
 check("founder tiene las 8 tools (incluye costos, ventas y las de cotización)",
       _t_founder == {"buscar_items", "crear_cotizacion", "cambiar_cliente_cotizacion",
                      "costo_item", "tabla_costos_proveedor", "calcular_flete_expreco",
                      "listar_clientes", "ventas_item"})
-check("segundo número SIN costos/ventas (internas del founder)",
-      _t_second == {"buscar_items", "crear_cotizacion", "cambiar_cliente_cotizacion",
-                    "calcular_flete_expreco", "listar_clientes"})
-check("dispatcher bloquea tool interna desde el segundo número",
+check("v32.5: segundo número y Eva tienen las mismas tools que el founder (con costos)",
+      _t_second == _t_founder
+      and {t["name"] for t in main._agent_tools_for("50431742019")} == _t_founder)
+check("v32.5: un número NO autorizado no ve tools de costos/ventas",
+      not ({t["name"] for t in main._agent_tools_for("50431740168")}
+           & {"costo_item", "tabla_costos_proveedor", "ventas_item"}))
+check("v32.5: dispatcher bloquea tool de costos desde número no autorizado",
       "exclusiva" in main._dispatch_agent_tool("costo_item", {"producto": "x"},
-                                               "50433340477").get("error", ""))
+                                               "50431740168").get("error", ""))
 check("dispatcher: tool desconocida → error controlado",
       "desconocida" in main._dispatch_agent_tool("nada", {}, "50497041381").get("error", ""))
 
@@ -1642,6 +1651,155 @@ check("memoria: _release_memory no revienta", main._release_memory() is None)
 _sys_p = main._build_sumin_system("ocupo los consumibles de mi cortadora de plasma", [])
 check("clientes: la regla de NO revelar el modelo de antorcha entra al hablar de plasma",
       "NO REVELAR EL MODELO DE ANTORCHA" in _sys_p and "foto del\n    difusor" in main.SUMIN_SYSTEM)
+
+
+# ─── v32.5: caso Eva 15-dic — rollo ER70S-6 33 LBS salía como 600 HT ───────
+_cat_rollos = [
+    {"item_id": "a", "item_name": 'MICROALAMBRE ER70S-6 0.035" 11 LBS', "name": 'MICROALAMBRE ER70S-6 0.035" 11 LBS',
+     "sku": "6010052", "unit": "ROLLO", "rate": 451.3},
+    {"item_id": "b", "item_name": "MICROALAMBRE 600 HT DE 0.045 33 LBS A.A.", "name": "MICROALAMBRE 600 HT DE 0.045 33 LBS A.A.",
+     "sku": "600HT", "unit": "ROLLO", "rate": 3500},
+    {"item_id": "c", "item_name": 'MICROALAMBRE E71T-1C/1M 0.045"(1.2mm) 33 LBS', "name": 'MICROALAMBRE E71T-1C/1M 0.045"(1.2mm) 33 LBS',
+     "sku": "E71T", "unit": "ROLLO", "rate": 1500},
+    {"item_id": "d", "item_name": 'MICROALAMBRE COBRIZADO ER70S-6 0.035" ROLLO 33 LBS', "name": 'MICROALAMBRE COBRIZADO ER70S-6 0.035" ROLLO 33 LBS',
+     "sku": "6010034", "unit": "LB", "rate": 27.88},
+    {"item_id": "e", "item_name": 'MICROALAMBRE COBRIZ 0.045" ER70S-6 33 LBS.', "name": 'MICROALAMBRE COBRIZ 0.045" ER70S-6 33 LBS.',
+     "sku": "6010029", "unit": "LB", "rate": 27.88},
+]
+_q_eva = '8 rollos Microalambre er70s-6 de 33 lbs de 0.035"'
+_sw = main._enforce_weight_match(_q_eva, _cat_rollos[0], [_cat_rollos[1], _cat_rollos[2], _cat_rollos[0]])
+check("rollo: el swap por peso NUNCA cambia de aleación (ER70S-6 ≠ 600 HT ni E71T-1)", _sw is None,
+      f"devolvió {(_sw or {}).get('item_name')}")
+_sw = main._enforce_weight_match(_q_eva, _cat_rollos[0], _cat_rollos[1:])
+check("rollo: el swap elige el ER70S-6 0.035 de 33 LBS (mismo alambre y diámetro)",
+      (_sw or {}).get("sku") == "6010034", f"devolvió {(_sw or {}).get('item_name')}")
+_sw = main._enforce_weight_match("ROLLO MICROALAMBRE 70S 0.045 33 LBS A.A.", _cat_rollos[1], _cat_rollos)
+check("rollo: corrección hablada '70S' sobre 600 HT → ER70S-6 0.045 33 LBS",
+      (_sw or {}).get("sku") == "6010029", f"devolvió {(_sw or {}).get('item_name')}")
+_orig_create = main.claude.messages.create
+_prompts = []
+def _fake_pick(**kw):
+    _prompts.append(kw["messages"][0]["content"])
+    r = MagicMock(); r.content = [MagicMock(text="6010034")]; return r
+main.claude.messages.create = _fake_pick
+try:
+    _m = main.match_product_to_catalog(_q_eva, _cat_rollos, requested_unit="ROLLO")
+finally:
+    main.claude.messages.create = _orig_create
+check("rollo: al pedir ROLLOS el matcher también ve los microalambres en LB con peso del rollo",
+      (_m or {}).get("sku") == "6010034" and "6010034" in (_prompts[0] if _prompts else ""),
+      f"devolvió {(_m or {}).get('item_name')}")
+_cv = main._convert_units(8, "ROLLO", "LB", 27.88, product_name=_q_eva,
+                          catalog_name='MICROALAMBRE COBRIZADO ER70S-6 0.035" ROLLO 33 LBS')
+check("rollo: 8 ROLLOS de un item en LB de 33 LBS → 264 LB al precio por libra",
+      _cv is not None and _cv[0] == 264 and _cv[1] == 27.88 and _cv[2] == "LB", str(_cv))
+check("rollo: ROLLO→LB sin peso del rollo en el nombre → no convierte",
+      main._convert_units(8, "ROLLO", "LB", 27.88, product_name="microalambre",
+                          catalog_name="MICROALAMBRE ER70S-6") is None)
+
+
+# ─── v32.5: línea de leads 3334-0477 (coexistencia) ────────────────────────
+import tempfile as _tf
+_orig_leads = (main.LEADS_PHONE_NUMBER_ID, main.LEADS_FILE, main.threading.Timer,
+               main.orchestrate, main.wa_send)
+_timers, _orch, _sent = [], [], []
+
+class _FakeTimer:
+    def __init__(self, secs, fn, args=None):
+        self.secs, self.fn, self.args, self.cancelled = secs, fn, args or [], False
+        _timers.append(self)
+    def start(self): pass
+    def cancel(self): self.cancelled = True
+    def fire(self): self.fn(*self.args)
+
+class _BG:
+    def __init__(self): self.tasks = []
+    def add_task(self, fn, *a): self.tasks.append((fn, a))
+
+main.LEADS_PHONE_NUMBER_ID = "L2PNID"
+main.LEADS_FILE = os.path.join(_tf.mkdtemp(), "leads.json")
+main._LEADS.clear(); main._LEADS_QUEUE.clear(); main._LEADS_TIMERS.clear(); main._LEADS_SUM_TIMERS.clear()
+main.threading.Timer = _FakeTimer
+main.orchestrate = lambda m: _orch.append((m, getattr(main._LINE_TLS, "line", None)))
+main.wa_send = lambda to, text: _sent.append((to, text))
+try:
+    _bg = _BG()
+    _cust = "50488887777"
+    main._route_webhook_change({"field": "messages", "value": {
+        "metadata": {"phone_number_id": "L2PNID"},
+        "contacts": [{"wa_id": _cust, "profile": {"name": "Taller López"}}],
+        "messages": [{"from": _cust, "type": "text", "text": {"body": "precio de boquillas tweco 0.035"}}]}}, _bg)
+    check("leads: mensaje que entra por el 3334-0477 va a leads_inbound (no directo al bot)",
+          len(_bg.tasks) == 1 and _bg.tasks[0][0] is main.leads_inbound)
+    _bg.tasks[0][0](*_bg.tasks[0][1])
+    check("leads: el bot NO contesta de una — espera LEADS_WAIT_MIN (5 min) a Daniel",
+          not _orch and len(_timers) == 1 and _timers[0].secs == 5 * 60)
+    check("leads: las respuestas a ese cliente salen por la línea 3334-0477",
+          main._wa_line_for(_cust)[0] == "L2PNID")
+    check("leads: lo que va a Daniel o al equipo sale SIEMPRE por el 88402536",
+          main._wa_line_for("50497041381")[0] == main.PHONE_NUMBER_ID
+          and main._wa_line_for("50431742019")[0] == main.PHONE_NUMBER_ID)
+    _timers[0].fire()
+    check("leads: pasaron 5 min sin respuesta → el bot atiende por la línea 2 y avisa a Daniel",
+          len(_orch) == 1 and _orch[0][1] == "leads"
+          and any(to == "50497041381" and "Lead sin contestar" in t for to, t in _sent))
+    # sigue escribiendo: el bot ya está atendiendo → respuesta inmediata
+    main.leads_inbound({"from": _cust, "type": "text", "text": {"body": "son para una Tweco #4"}})
+    check("leads: con el bot ya atendiendo, los mensajes siguientes se contestan sin esperar",
+          len(_orch) == 2)
+    # eco de un mensaje que mandó el BOT → no cuenta como Daniel
+    main._leads_db()["sent_ids"].append("wamid.BOT1")
+    main.leads_mark_human(_cust, {"id": "wamid.BOT1", "to": _cust})
+    check("leads: el eco de un mensaje del propio bot NO lo saca del chat",
+          main._leads_bot_engaged(main._leads_conv(_cust)))
+    # Daniel escribe desde su app → el bot se retira
+    _orig_ls, _orig_ss = main.load_state, main.save_state
+    main.load_state = lambda: {"conversations": {}}
+    main.save_state = lambda st: None
+    try:
+        main._route_webhook_change({"field": "smb_message_echoes", "value": {
+            "metadata": {"phone_number_id": "L2PNID"},
+            "message_echoes": [{"id": "wamid.DANIEL", "from": "50433340477", "to": _cust,
+                                "type": "text", "text": {"body": "Hola, ya lo atiendo"}}]}}, _BG())
+    finally:
+        main.load_state, main.save_state = _orig_ls, _orig_ss
+    main.leads_inbound({"from": _cust, "type": "text", "text": {"body": "ok gracias"}})
+    check("leads: Daniel contestó desde su app → el bot se retira de ese chat",
+          len(_orch) == 2 and not main._leads_bot_engaged(main._leads_conv(_cust)))
+    # lead nuevo al que Daniel contesta dentro de los 5 min
+    _c2 = "50477776666"
+    _n_t = len(_timers)
+    main.leads_inbound({"from": _c2, "type": "text", "text": {"body": "buenas, precio del 6011"}})
+    main.leads_mark_human(_c2, {"id": "wamid.D2", "to": _c2})
+    _timers[_n_t].fire()
+    check("leads: si Daniel contesta antes de los 5 min, el bot nunca entra",
+          len(_orch) == 2 and _timers[_n_t].cancelled)
+    # familia/equipo escribiendo al 3334-0477 no es lead
+    main.leads_inbound({"from": "50431742019", "type": "text", "text": {"body": "hola hijo"}})
+    check("leads: un número autorizado que escribe al 3334-0477 no es lead (se ignora)",
+          "50431742019" not in main._LEADS_QUEUE and len(_orch) == 2)
+    # el mismo cliente escribe luego al 88402536 → vuelve a la línea del bot
+    _bg3 = _BG()
+    main._route_webhook_change({"field": "messages", "value": {
+        "metadata": {"phone_number_id": "BOTPNID"},
+        "messages": [{"from": _cust, "type": "text", "text": {"body": "hola"}}]}}, _bg3)
+    check("leads: si el cliente escribe al 88402536, sus respuestas vuelven a salir por el bot",
+          _bg3.tasks and _bg3.tasks[0][0] is main.orchestrate
+          and main._wa_line_for(_cust)[0] == main.PHONE_NUMBER_ID)
+    main._LINE_TLS.line = "leads"
+    try:
+        check("leads: en la línea 2 el prompt de clientes trae las reglas de consumibles MIG/plasma",
+              "WHATSAPP PERSONAL DE DANIEL" in main._build_sumin_system("boquillas para plasma", []))
+    finally:
+        main._LINE_TLS.line = None
+    check("leads: fuera de la línea 2 el prompt NO trae esa sección",
+          "WHATSAPP PERSONAL DE DANIEL" not in main._build_sumin_system("boquillas para plasma", []))
+finally:
+    (main.LEADS_PHONE_NUMBER_ID, main.LEADS_FILE, main.threading.Timer,
+     main.orchestrate, main.wa_send) = _orig_leads
+    main._LEADS.clear()
+check("leads: con WA_LEADS_PHONE_NUMBER_ID vacío todo sale por el 88402536",
+      main._wa_line_for("50488887777")[0] == main.PHONE_NUMBER_ID)
 
 
 # ─── Resumen final ─────────────────────────────────────────────────────────

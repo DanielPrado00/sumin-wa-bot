@@ -18,3 +18,9 @@ services:
         sync: false
       - key: ANTHROPIC_API_KEY
         sync: false
+      # v32.5 — línea de leads (WhatsApp de Daniel 3334-0477 en coexistencia).
+      # Vacío = apagada. Ver docs/LINEA_LEADS_33340477.md
+      - key: WA_LEADS_PHONE_NUMBER_ID
+        sync: false
+      - key: LEADS_WAIT_MIN
+        value: "5"
