@@ -2859,6 +2859,7 @@ def _prefilter_catalog(query: str, catalog: list, top_n: int = 200) -> list:
     # 33-LBS variant has more matching keywords (e.g. 'COBRIZADO' from synonym
     # expansion that happens to be in the 33-lb name but not the 11-lb name).
     query_weights = _extract_weights(query)
+    query_alloys = _extract_wire_alloys(query)
     scored: list[tuple[int, int, float, dict]] = []
     for item in catalog:
         raw_name = item.get("item_name") or ""
@@ -2897,6 +2898,16 @@ def _prefilter_catalog(query: str, catalog: list, top_n: int = 200) -> list:
                 elif cand_weights - query_weights:
                     score -= 4
 
+        # v32.5: aleación de alambre como restricción dura (EST-007677). Pesa
+        # más que el bono de peso: un ER308L de 11 LBS no puede ganarle a un
+        # E71T-GS de 10 LBS cuando se pidió E71T-GS de 11.
+        if query_alloys:
+            alloy_ok = _alloys_match(query_alloys, raw_name)
+            if alloy_ok is True:
+                score += 4
+            elif alloy_ok is False:
+                score -= 12
+
         if score > 0:
             brand_boost = 1 if _is_aa_brand(item) else 0
             stock = float(item.get("stock_on_hand") or 0)
@@ -2910,6 +2921,122 @@ def _prefilter_catalog(query: str, catalog: list, top_n: int = 200) -> list:
 _ROLLISH_RE = re.compile(
     r"\brollos?\b|\bspools?\b|microalambre|micro alambre|alambre|tubular|"
     r"e71t|er70s|er308|er309|er316|er4043|er5356|flux", re.IGNORECASE)
+
+
+# v32.5 (16-dic, caso EST-007677): Daniel pidió "rollo de E71T-GS 0.035 de 11
+# libras" y el bot puso "MICROALAMBRE ER308L 0.035\" DE 11 LBS". El prefilter
+# premiaba diámetro + peso y nada castigaba que la ALEACIÓN fuera otra. La
+# aleación de un alambre MIG/tubular (E71T-GS, E71T-11, ER70S-6, ER308L,
+# ER4043...) es lo que define el producto: el diámetro y el peso solo eligen la
+# presentación. Se vuelve restricción dura en el prefilter y en los guards.
+_WIRE_ALLOY_RE = re.compile(
+    r"\b(E\s?R\s?-?\s?\d{2,4}[A-Z]?(?:\s?-\s?[A-Z]?\d{1,2})?[A-Z]?"
+    r"|E\s?\d{2}\s?T(?:\s?-?\s?(?:GS|G|\d{1,2}[A-Z]?(?:/\d?[A-Z])?))?)(?![A-Z0-9])",
+    re.IGNORECASE)
+
+
+def _extract_wire_alloys(text: str) -> set[str]:
+    """Códigos de aleación de alambre en forma canónica: 'E71T-GS' → 'E71TGS',
+    'ER70S-6' → 'ER70S6', 'E71T-1C/1M' → 'E71T1C1M'."""
+    if not text:
+        return set()
+    return {re.sub(r"[^A-Z0-9]", "", m.group(1).upper())
+            for m in _WIRE_ALLOY_RE.finditer(text)}
+
+
+def _alloy_codes_compatible(a: str, b: str) -> bool:
+    """Igual, o uno es el otro más letras ('E71T1' ~ 'E71T1C1M'), pero nunca
+    'E71T1' ~ 'E71T11' (otro número = otra aleación)."""
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) < len(b) else (b, a)
+    return long_.startswith(short) and long_[len(short)].isalpha()
+
+
+def _alloys_match(q_alloys: set[str], name: str) -> bool | None:
+    """True si el ítem comparte aleación con el pedido, False si tiene OTRA
+    aleación, None si no se puede decir (pedido o ítem sin código)."""
+    c_alloys = _extract_wire_alloys(name)
+    if not q_alloys or not c_alloys:
+        return None
+    return any(_alloy_codes_compatible(a, b) for a in q_alloys for b in c_alloys)
+
+
+_WIRE_DIAM_RE = re.compile(r"(?<![\d.])0?\.0\d{2}(?!\d)")
+
+
+def _wire_diameters(text: str) -> set[str]:
+    """Diámetros MIG en pulgada decimal ('0.035', '.035' → '0.035'). Aplica
+    la normalización mm→pulgada del query antes (0.9 mm → 0.035)."""
+    if not text:
+        return set()
+    t = _normalize_query_for_search(text)
+    return {("0" + d) if d.startswith(".") else d for d in _WIRE_DIAM_RE.findall(t)}
+
+
+def _wire_candidate_ok(client_query: str, cand: dict) -> bool:
+    """Mismo alloy (si el pedido trae uno) y mismo diámetro MIG (si trae uno)."""
+    name = cand.get("item_name", "") or ""
+    q_alloys = _extract_wire_alloys(client_query)
+    if q_alloys and _alloys_match(q_alloys, name) is not True:
+        return False
+    q_d = _wire_diameters(client_query)
+    if q_d and not (q_d & _wire_diameters(name)):
+        return False
+    return True
+
+
+def _near_weight_candidate(client_query: str, pool: list) -> dict | None:
+    """v32.5: no existe el rollo con el peso exacto (E71T-GS 0.035 de 11 lb)
+    pero sí el mismo alambre con ±1 lb (10 lb): ese es el que se cotiza. Solo
+    con aleación Y diámetro en el pedido, para no sustituir otra cosa."""
+    q_w = _extract_weights(client_query)
+    if not q_w or not _extract_wire_alloys(client_query) or not _wire_diameters(client_query):
+        return None
+    best = None
+    for cand in pool or []:
+        if float(cand.get("rate") or 0) <= 0 or not _wire_candidate_ok(client_query, cand):
+            continue
+        c_w = _extract_weights(cand.get("item_name", "") or "")
+        diffs = [abs(int(a) - int(b)) for a in q_w for b in c_w]
+        if not diffs or min(diffs) > 1:
+            continue
+        key = (min(diffs), not _is_aa_brand(cand), -float(cand.get("stock_on_hand") or 0))
+        if best is None or key < best[0]:
+            best = (key, cand)
+    if best:
+        log_action("ZohoAPI", "weight_near_swap",
+                   f"query='{client_query[:50]}' → '{(best[1].get('item_name') or '')[:45]}'")
+        return best[1]
+    return None
+
+
+def _enforce_alloy_match(client_query: str, picked: dict | None,
+                         focused: list) -> dict | None:
+    """v32.5: guard DETERMINÍSTICO post-LLM. Si el pedido nombra una aleación
+    de alambre y el ítem elegido tiene OTRA, se cambia al ítem de la aleación
+    pedida (mismo diámetro, mismo peso o ±1 lb). Si no existe, NINGUNO: mejor
+    decir 'no encontré' que cotizar ER308L por E71T-GS."""
+    if not picked:
+        return picked
+    q_alloys = _extract_wire_alloys(client_query)
+    if not q_alloys or _alloys_match(q_alloys, picked.get("item_name", "") or "") is not False:
+        return picked
+    q_w = _extract_weights(client_query)
+    for cand in focused:
+        if float(cand.get("rate") or 0) <= 0 or not _wire_candidate_ok(client_query, cand):
+            continue
+        c_w = _extract_weights(cand.get("item_name", "") or "")
+        if not q_w or (q_w & c_w):
+            log_action("ZohoAPI", "alloy_swap",
+                       f"'{(picked.get('item_name') or '')[:40]}' → '{(cand.get('item_name') or '')[:40]}'")
+            return cand
+    near = _near_weight_candidate(client_query, focused)
+    if near:
+        return near
+    log_action("ZohoAPI", "alloy_mismatch_none",
+               f"query='{client_query[:50]}' picked='{(picked.get('item_name') or '')[:40]}'")
+    return None
 
 
 # v32.2 — regla de Daniel (09-dic): en ELECTRODOS inoxidables "308" es el 308-16,
@@ -2990,11 +3117,17 @@ def _enforce_weight_match(client_query: str, picked: dict | None,
         return picked
     for cand in focused:
         c_w = _extract_weights(cand.get("item_name", "") or "")
-        if (c_w & q_w) and float(cand.get("rate") or 0) > 0:
+        # v32.5: solo cambiar a otro rollo del MISMO alambre (aleación +
+        # diámetro). Antes podía saltar a un ER308L solo porque pesaba 11 lb.
+        if ((c_w & q_w) and float(cand.get("rate") or 0) > 0
+                and _wire_candidate_ok(client_query, cand)):
             log_action("ZohoAPI", "weight_swap",
                        f"'{(picked.get('item_name') or '')[:40]}' → "
                        f"'{(cand.get('item_name') or '')[:40]}' (query pedía {sorted(q_w)} lbs)")
             return cand
+    near = _near_weight_candidate(client_query, focused)
+    if near:
+        return near
     if p_w:
         log_action("ZohoAPI", "weight_mismatch_none",
                    f"query='{client_query[:50]}' picked='{(picked.get('item_name') or '')[:40]}'")
@@ -3135,7 +3268,9 @@ def match_product_to_catalog(client_query: str, catalog: list,
                 f"Si no hay match claro, responde NINGUNO."}]
         ).content[0].text.strip()
         if not response or response.upper() == "NINGUNO":
-            return None
+            # v32.5: el prompt pide NINGUNO si no hay el peso exacto; si existe
+            # el mismo alambre con ±1 lb (11 → 10), ese se cotiza.
+            return _near_weight_candidate(client_query, focused)
         sku_clean = response.strip()
 
         picked = None
@@ -3155,6 +3290,8 @@ def match_product_to_catalog(client_query: str, catalog: list,
                         break
                 if picked:
                     break
+        # v32.5: aleación de alambre pedida ≠ elegida → corregir o NINGUNO
+        picked = _enforce_alloy_match(client_query, picked, focused)
         # v30.4: verificación determinística de peso de presentación
         picked = _enforce_weight_match(client_query, picked, focused)
         # v32.2: electrodo inoxidable sin L ≠ con L
@@ -3702,6 +3839,41 @@ _SPEC_DIAM_RE = re.compile(
 _SPEC_WEIGHT_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:lbs?|libras?|kg|kilos?)\b", re.IGNORECASE)
 
 
+def _same_product_family(new_text: str, old_name: str) -> bool:
+    """¿La corrección habla del mismo tipo de producto que el item actual?
+    (comparten un código/palabra, o es un electrodo por otro electrodo). Un
+    rollo de alambre MIG/tubular por un electrodo NO es la misma familia."""
+    if not new_text or not old_name:
+        return False
+    _generic = {"para", "con", "rollo", "rollos", "libra", "libras", "lbs", "und",
+                "unidad", "unidades", "electrodo", "electrodos", "boquilla", "boquillas",
+                "varilla", "varillas", "microalambre", "alambre", "antorcha", "marca",
+                "aqui", "va", "del", "los", "las"}
+    _tok = lambda t: {w for w in re.findall(r"[a-z0-9]+", _strip_accents(t).lower())
+                      if len(w) >= 3 and not w.isdigit() and w not in _generic}
+    if _tok(new_text) & _tok(old_name):
+        return True
+    old_is_electrode = "ELECT" in old_name.upper() and not _ROLLISH_RE.search(old_name)
+    return bool(old_is_electrode and not _ROLLISH_RE.search(new_text)
+                and re.search(r"\bE?\d{4}\b", new_text))
+
+
+_ROLL_COUNT_RE = re.compile(
+    r"\b(\d+|un|una|uno|dos|tres|cuatro|cinco|seis|diez)\s+"
+    r"(?:rollos?|spools?|carretes?|unidades?|und|cajas?)\b", re.IGNORECASE)
+_WORD_NUM = {"un": 1, "una": 1, "uno": 1, "dos": 2, "tres": 3, "cuatro": 4,
+             "cinco": 5, "seis": 6, "diez": 10}
+
+
+def _count_in_text(text: str) -> float | None:
+    """'1 rollo de E71T-GS' → 1, 'dos rollos' → 2. None si no dice cuántos."""
+    m = _ROLL_COUNT_RE.search(text or "")
+    if not m:
+        return None
+    w = m.group(1).lower()
+    return float(_WORD_NUM.get(w) or int(w))
+
+
 def _carry_item_specs(new_text: str, old_name: str) -> str:
     """v32.4: al corregir el PRODUCTO de un item ('2 rollos de e71t-gs de 2
     libras'), si la corrección no trae diámetro o peso de presentación y el
@@ -3711,14 +3883,7 @@ def _carry_item_specs(new_text: str, old_name: str) -> str:
         return new_text
     # solo si es el MISMO tipo de producto (comparten un código/palabra, o es
     # un cambio de electrodo por otro electrodo); si no, no se arrastra nada
-    _generic = {"para", "con", "rollo", "rollos", "libra", "libras", "lbs", "und",
-                "unidad", "unidades", "electrodo", "electrodos", "boquilla", "boquillas",
-                "varilla", "varillas", "microalambre", "alambre", "antorcha", "marca"}
-    _tok = lambda t: {w for w in re.findall(r"[a-z0-9]+", _strip_accents(t).lower())
-                      if len(w) >= 3 and not w.isdigit() and w not in _generic}
-    same_family = bool(_tok(new_text) & _tok(old_name)) or (
-        "ELECTRODO" in old_name.upper() and re.search(r"\bE?\d{4}\b", new_text))
-    if not same_family:
+    if not _same_product_family(new_text, old_name):
         return new_text
     out = new_text
     if not _SPEC_DIAM_RE.search(out):
@@ -3734,7 +3899,8 @@ def _carry_item_specs(new_text: str, old_name: str) -> str:
     return out
 
 
-def _apply_one_correction(pc: dict, correction: dict) -> tuple[bool, str]:
+def _apply_one_correction(pc: dict, correction: dict,
+                          user_text: str = "") -> tuple[bool, str]:
     """Apply a single correction (item_index + field + new_value) to pc['line_items'].
     Returns (ok, error_msg). Mutates pc in place."""
     try:
@@ -3751,6 +3917,26 @@ def _apply_one_correction(pc: dict, correction: dict) -> tuple[bool, str]:
             qty = float(str(new_value).replace(",", ""))
         except Exception:
             return False, f"cantidad inválida para item {idx}: {new_value!r}"
+        # v32.5 (EST-007677): "o 10 libras" sobre un ROLLO es el peso del rollo,
+        # no 10 rollos ni 10 libras sueltas. Si el mensaje dice N libras/lbs y
+        # el item es un rollo con peso en el nombre: mismo peso → nada que
+        # cambiar; otro peso → es cambio de presentación (producto).
+        weights_said = _extract_weights(user_text or "")
+        name_w = _extract_weights(li.get("name") or "")
+        is_roll = (_normalize_unit(li.get("unit") or "") == "ROLLO"
+                   or (_ROLLISH_RE.search(li.get("name") or "") and name_w))
+        if is_roll and name_w and weights_said and f"{qty:g}" in weights_said:
+            if weights_said & name_w:
+                log_action("ConfirmAgent", "quantity_is_roll_weight",
+                           f"item={idx} '{(user_text or '')[:40]}' = peso del rollo, sin cambio")
+                return True, ""
+            # mismo alambre, otro peso: se cambia solo el peso en el nombre
+            new_w = sorted(weights_said - name_w)[0]
+            variant = _SPEC_WEIGHT_RE.sub(f"{new_w} LBS", li.get("name") or "", count=1)
+            log_action("ConfirmAgent", "quantity_to_variant",
+                       f"item={idx} '{(user_text or '')[:40]}' → '{variant[:50]}'")
+            return _apply_one_correction(
+                pc, {"item_index": idx, "field": "product", "new_value": variant})
         li["quantity"] = qty
     else:
         # v20 fix: extract_items_for_quote only returns intent ({product, quantity,
@@ -3760,17 +3946,38 @@ def _apply_one_correction(pc: dict, correction: dict) -> tuple[bool, str]:
         # "vidrio #12 200 unidades" — bot said "Aplicando corrección" but the
         # PDF still had the old BOQUILLA TIG line).
         # Now go straight to the catalog matcher.
-        new_value_str = _carry_item_specs(str(new_value).strip(), li.get("name") or "")
+        raw_value = str(new_value).strip()
+        new_value_str = _carry_item_specs(raw_value, li.get("name") or "")
         # Use the existing unit if available — keeps the LB/UND/KG narrowing
         # consistent with what the customer originally asked for that line.
+        # v32.5 (EST-007677): pero NO si la corrección es otro tipo de producto
+        # (rollo de E71T-GS en lugar de electrodo 8018 por libra): angostar a LB
+        # dejaba fuera los rollos (unidad ROLLO) y ganaba un ER308L viejo en LB.
         prev_unit = li.get("unit") or ""
+        old_name = li.get("name") or ""
+        if prev_unit and (not _same_product_family(raw_value, old_name)
+                          or (_ROLLISH_RE.search(raw_value) and not _ROLLISH_RE.search(old_name))):
+            log_action("ConfirmAgent", "unit_narrowing_dropped",
+                       f"item={idx} prev_unit={prev_unit} '{raw_value[:50]}'")
+            prev_unit = ""
         matched = zoho_search_item_for_quote(new_value_str, requested_unit=prev_unit)
         if not matched:
             return False, f"no encontré '{new_value_str}' en el catálogo"
+        old_unit = _normalize_unit(li.get("unit") or "")
         li["item_id"] = matched.get("item_id") or li.get("item_id")
         li["name"]    = matched.get("name") or li.get("name")
         li["rate"]    = matched.get("rate") if matched.get("rate") is not None else li.get("rate")
         li["unit"]    = matched.get("unit") or li.get("unit")
+        # v32.5: si cambió la unidad (100 LB de electrodo → rollo), la cantidad
+        # vieja ya no sirve: se toma la que diga el mensaje ('1 rollo') o 1.
+        new_unit = _normalize_unit(li.get("unit") or "")
+        if old_unit and new_unit and new_unit != old_unit and new_unit != "LB":
+            new_qty = _count_in_text(raw_value)
+            if new_qty is None:
+                new_qty = 1.0
+            log_action("ConfirmAgent", "quantity_reset",
+                       f"item={idx} {li.get('quantity')} {old_unit} → {new_qty:g} {new_unit}")
+            li["quantity"] = new_qty
         log_action("ConfirmAgent", "product_swap",
                    f"item={idx} '{new_value_str}' → {li['name']} (id={li['item_id']})")
     return True, ""
@@ -3918,7 +4125,7 @@ def confirmation_agent(
         applied = 0
         errors  = []
         for c in corrections:
-            ok, err = _apply_one_correction(pc, c)
+            ok, err = _apply_one_correction(pc, c, user_text=text)
             if ok:
                 applied += 1
             else:
