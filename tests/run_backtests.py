@@ -1686,6 +1686,54 @@ check("credit: al cliente externo no se le habla de saldo ni de Anthropic",
 main._TEST_STATE.capture = None
 main._CREDIT_NOTICE_SENT.clear(); main._CREDIT_OWNER_NOTIFIED["at"] = 0.0
 
+section("v32.5 Cliente dudoso: preguntar en vez de crear")
+_cs = [{"contact_name": n, "contact_id": str(i)} for i, n in enumerate([
+    "BIJAO ELECTRIC COMPANY S.A. DE C.V.", "ELECTRIC SOLAR", "OSORIO ELECTRIC",
+    "INVERSIONES J R ELECTRIC", "DIAMOND ELECTRIC COMPANY,S DE R.L",
+    "AZUCARERA DEL NORTE", "AZUCARERA CHOLUTECA", "MARIA LOPEZ"])]
+def _amb(n):
+    return main._ambiguous_candidates(n, main._significant_tokens(n), _cs)
+check("cliente: 'Vihau Electric' (audio) pregunta y propone BIJAO primero",
+      _amb("Vihau Electric")[:1] == ["BIJAO ELECTRIC COMPANY S.A. DE C.V."], str(_amb("Vihau Electric")))
+check("cliente: 'Vijao Electric' (v/b) cruza con BIJAO sin preguntar", _amb("Vijao Electric") == [])
+check("cliente: 'Bijao Electric' cruza directo", _amb("Bijao Electric") == [])
+check("cliente: 'Azucarera' sola pregunta entre las dos",
+      set(_amb("Azucarera")[:2]) == {"AZUCARERA DEL NORTE", "AZUCARERA CHOLUTECA"})
+check("cliente: 'Asucarera del Norte' (z/s) cruza directo", _amb("Asucarera del Norte") == [])
+check("cliente: nombre nuevo sin parecidos no pregunta", _amb("Ferreteria Lara") == [])
+check("cliente: 'Mario Lopez' no se vuelve MARIA LOPEZ sola",
+      main._match_score(main._significant_tokens("Mario Lopez"), "MARIA LOPEZ") < 0.9)
+check("cliente: sonido igual b/v, h muda", main._sound_alike("vihau", "bijao") == 0.5
+      and main._sound_alike("gomez", "gomes") == 1.0 and main._sound_alike("hidalgo", "idalgo") == 1.0)
+_o_amb = main._customer_ambiguity
+_o_create = main.zoho_create_estimate
+_created = []
+_o_cat = main.fetch_zoho_catalog
+main._customer_ambiguity = lambda n: ["BIJAO ELECTRIC COMPANY S.A. DE C.V.", "ELECTRIC SOLAR"]
+main.zoho_create_estimate = lambda *a, **k: _created.append(a) or None
+_cat = [{"item_id": "er308", "item_name": 'VARILLA DE APORTE ER308L 1/8" X 39"', "unit": "LB", "rate": 285.0}]
+main.fetch_zoho_catalog = lambda: _cat
+try:
+    _iid = "er308"
+    _r = main._tool_crear_cotizacion(
+        {"cliente": "Vihau Electric", "items": [{"item_id": _iid, "cantidad": 30, "unidad": "LB"}]},
+        {"from_number": "50497041381", "state": None})
+    check("cliente: crear_cotizacion con cliente dudoso NO crea nada y pide preguntar",
+          not _created and "BIJAO" in str(_r.get("error", "")) and "cliente_nuevo" in str(_r.get("error", "")),
+          str(_r)[:200])
+    _r2 = main._tool_crear_cotizacion(
+        {"cliente": "Vihau Electric", "cliente_nuevo": True,
+         "items": [{"item_id": _iid, "cantidad": 30, "unidad": "LB"}]},
+        {"from_number": "50497041381", "state": None})
+    check("cliente: con cliente_nuevo=true sí sigue a crear", bool(_created), str(_r2)[:200])
+finally:
+    main.fetch_zoho_catalog = _o_cat
+    main._customer_ambiguity = _o_amb
+    main.zoho_create_estimate = _o_create
+_props = {t["name"]: t["input_schema"]["properties"] for t in main._AGENT_TOOL_DEFS}
+check("cliente: herramientas aceptan cliente_nuevo",
+      "cliente_nuevo" in _props["crear_cotizacion"] and "cliente_nuevo" in _props["cambiar_cliente_cotizacion"])
+
 # ─── Resumen final ─────────────────────────────────────────────────────────
 print()
 total = len(results)

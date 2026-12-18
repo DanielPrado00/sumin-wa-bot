@@ -4776,6 +4776,61 @@ def _significant_tokens(s: str) -> set[str]:
     }
 
 
+def _phonetic_es(token: str) -> str:
+    """v32.5: forma 'como suena' de una palabra en español, para cruzar
+    nombres que el audio transcribió con otra ortografía (Vihau ≈ Bijao,
+    Sevilla ≈ Cevilla). b/v iguales, j y g suave → h, h muda, z/c suave → s,
+    ll → y, qu/c/k → k."""
+    t = _strip_accents((token or "").lower())
+    t = re.sub(r"[^a-z0-9ñ]", "", t)
+    t = t.replace("ll", "y").replace("qu", "k")
+    t = re.sub(r"g(?=[ei])", "h", t)
+    t = re.sub(r"c(?=[ei])", "s", t)
+    t = t.replace("v", "b").replace("j", "h").replace("z", "s")
+    t = t.replace("c", "k").replace("h", "")
+    return re.sub(r"(.)\1+", r"\1", t)
+
+
+def _sound_alike(a: str, b: str) -> float:
+    """1.0 si las palabras son iguales o suenan igual (Gomez/Gomes,
+    Sevilla/Cevilla); 0.5 si solo se parecen (Vihau/Bijao, pero también
+    Mario/María), para que eso solo sirva para PREGUNTAR, nunca para
+    escoger el cliente solo; 0.0 si no."""
+    if a == b:
+        return 1.0
+    if len(a) < 4 or len(b) < 4 or a.isdigit() or b.isdigit():
+        return 0.0
+    pa, pb = _phonetic_es(a), _phonetic_es(b)
+    if not pa or not pb:
+        return 0.0
+    if pa == pb:
+        return 1.0
+    from difflib import SequenceMatcher
+    if (pa[0] == pb[0] and abs(len(pa) - len(pb)) <= 1
+            and SequenceMatcher(None, pa, pb).ratio() >= 0.75):
+        return 0.5
+    return 0.0
+
+
+def _sound_alike_overlap(query_tokens: set[str], cand_tokens: set[str]) -> float:
+    """Cuántas palabras de la consulta están en el candidato, exactas o que
+    suenan igual (cada palabra del candidato se usa una sola vez)."""
+    used: set[str] = set()
+    n = 0.0
+    for q in sorted(query_tokens, key=lambda t: (t not in cand_tokens, t)):
+        if q in cand_tokens and q not in used:
+            used.add(q); n += 1
+            continue
+        best, best_c = 0.0, None
+        for c in sorted(cand_tokens - used):
+            w = _sound_alike(q, c)
+            if w > best:
+                best, best_c = w, c
+        if best_c is not None:
+            used.add(best_c); n += best
+    return n
+
+
 def _match_score(query_tokens: set[str], candidate: str) -> float:
     """Score a candidate name 0.0–1.0 by token overlap + sequence ratio.
 
@@ -4791,11 +4846,14 @@ def _match_score(query_tokens: set[str], candidate: str) -> float:
     cand_tokens = _significant_tokens(candidate)
     if not cand_tokens:
         return 0.0
-    overlap = query_tokens & cand_tokens
-    if not overlap:
+    # v32.5: además de la coincidencia exacta, cuenta una palabra que SUENA
+    # igual en español (Gomes/Gomez, b/v, h muda) y media palabra si solo se
+    # parece (Whisper oyó "Vihau" por "Bijao"). Solo palabras de 4+ letras.
+    n_overlap = _sound_alike_overlap(query_tokens, cand_tokens)
+    if not n_overlap:
         return 0.0
-    coverage = len(overlap) / len(query_tokens)
-    jaccard = len(overlap) / len(query_tokens | cand_tokens)
+    coverage = n_overlap / len(query_tokens)
+    jaccard = n_overlap / (len(query_tokens) + len(cand_tokens) - n_overlap)
     try:
         from difflib import SequenceMatcher
         seq = SequenceMatcher(
@@ -4865,6 +4923,72 @@ def _authorize_pricebook(from_phone: str, customer_name: str) -> tuple[str, bool
     except Exception as e:
         log_action("AntiImpersonation", "error", str(e)[:200])
     return customer_name, False, ""
+
+
+def _customer_ambiguity(name: str) -> list[str]:
+    """v32.5: antes de crear una cotización, revisa si el nombre del cliente
+    se parece a VARIOS clientes de Zoho sin que ninguno gane claro. En ese
+    caso zoho_get_or_create_customer crearía un cliente nuevo (así nació
+    'Vihau Electric' el 18-dic en vez de BIJAO ELECTRIC COMPANY). Devuelve
+    los nombres parecidos (máx. 4) para que el bot pregunte; [] si no hay
+    duda, si es Consumidor Final, si hay coincidencia exacta o en pruebas."""
+    clean = (name or "").strip()
+    if not clean or clean.lower() == "consumidor final" or _is_test_mode():
+        return []
+    if CLIENT_ALIASES.get(_strip_accents(clean).lower()):
+        return []
+    token = get_zoho_access_token()
+    if not token or not ZOHO_ORG_ID:
+        return []
+    q = _significant_tokens(clean) or set(_normalize_for_match(clean).split())
+    if not q:
+        return []
+    primary = sorted(q, key=len, reverse=True)[0]
+    try:
+        r = httpx.get(
+            "https://www.zohoapis.com/books/v3/contacts",
+            params={"organization_id": ZOHO_ORG_ID, "search_text": primary, "per_page": 50},
+            headers={"Authorization": f"Zoho-oauthtoken {token}"},
+            timeout=10,
+        )
+        contacts = r.json().get("contacts", []) if r.status_code == 200 else []
+    except Exception as e:
+        log_action("ZohoAPI", "customer_ambiguity_error", str(e)[:200])
+        return []
+    return _ambiguous_candidates(clean, q, contacts)
+
+
+def _ambiguous_candidates(clean_name: str, query_tokens: set[str], contacts: list[dict]) -> list[str]:
+    """Misma regla de confianza que zoho_get_or_create_customer: devuelve los
+    candidatos solo cuando hay parecidos y ninguno es claro."""
+    low = clean_name.lower()
+    if any((c.get("contact_name") or "").strip().lower() == low for c in contacts):
+        return []
+    scored = sorted(
+        ((_match_score(query_tokens, c.get("contact_name", "")), c.get("contact_name", ""))
+         for c in contacts if c.get("contact_name")),
+        reverse=True)
+    scored = [x for x in scored if x[0] > 0]
+    if not scored:
+        return []
+    top = scored[0][0]
+    second = scored[1][0] if len(scored) > 1 else 0.0
+    gap = top - second
+    if (top >= 0.6 and gap >= 0.2) or (top >= 0.9 and gap >= 0.1):
+        return []
+    return [n for _sc, n in scored[:4]]
+
+
+def _ambiguity_error(cliente: str, cands: list[str]) -> dict:
+    lista = "; ".join(cands)
+    log_action("ZohoAPI", "customer_ambiguous_ask", f"'{cliente}' → {lista}")
+    return {"error": (
+        f"NO se creó nada: el cliente '{cliente}' no coincide con seguridad con "
+        f"ningún cliente de Zoho. Parecidos: {lista}. Preguntale a Daniel en UNA "
+        "línea a cuál de estos se refiere (el audio puede haber cambiado letras, "
+        "p. ej. V/B). Cuando conteste, volvé a llamar con el nombre exacto del "
+        "cliente que eligió; si dice que es un cliente NUEVO, llamá con "
+        "cliente_nuevo=true.")}
 
 
 def zoho_get_or_create_customer(name: str, phone: str) -> str | None:
@@ -7300,6 +7424,10 @@ def _tool_crear_cotizacion(args: dict, ctx: dict) -> dict:
                    f"{row['destino']} peso={peso} L{fcalc['total']}")
 
     customer_name, _down, _msg = _authorize_pricebook(from_number, cliente)
+    if not args.get("cliente_nuevo"):
+        _cands = _customer_ambiguity(customer_name)
+        if _cands:
+            return _ambiguity_error(customer_name, _cands)
     estimate = zoho_create_estimate(customer_name, from_number, line_items)
     if not estimate:
         return {"error": "Zoho rechazó la cotización (no se creó). Revisá cliente e items."}
@@ -7380,6 +7508,10 @@ def _tool_cambiar_cliente_cotizacion(args: dict, ctx: dict) -> dict:
         return {"error": f"solo puedo cambiar la última cotización de este chat ({num}). "
                          "Para otra, que Daniel diga 'a la que termina en NNNN…'."}
     customer_name, _down, _msg = _authorize_pricebook(from_number, cliente)
+    if not args.get("cliente_nuevo"):
+        _cands = _customer_ambiguity(customer_name)
+        if _cands:
+            return _ambiguity_error(customer_name, _cands)
     if _is_test_mode():
         customer_id = "TEST-CUSTOMER"
     else:
@@ -7435,13 +7567,15 @@ _AGENT_TOOL_DEFS = [
              "required": ["item_id", "cantidad"]}},
          "flete_destino": {"type": "string", "description": "Ciudad o lugar del envío, SOLO si Daniel pidió envío/flete."},
          "flete_origen": {"type": "string", "description": "Solo si dijo 'desde Tegucigalpa'. Por defecto San Pedro Sula."},
-         "flete_peso_lbs": {"type": "number", "description": "Peso del envío en libras, solo si Daniel lo dicta o si el pedido no tiene peso propio (accesorios)."}},
+         "flete_peso_lbs": {"type": "number", "description": "Peso del envío en libras, solo si Daniel lo dicta o si el pedido no tiene peso propio (accesorios)."},
+         "cliente_nuevo": {"type": "boolean", "description": "true SOLO si la herramienta avisó que el cliente era dudoso y Daniel confirmó que es un cliente nuevo."}},
          "required": ["cliente", "items"]}},
     {"name": "cambiar_cliente_cotizacion",
      "description": "Cambia el CLIENTE de la última cotización creada en este chat (la misma estimación en Zoho, sin duplicar) y le reenvía el PDF a Daniel. Usala cuando diga 'ponela a nombre de X', 'era consumidor final' o corrija el nombre justo después de crearla.",
      "input_schema": {"type": "object", "properties": {
          "cliente": {"type": "string", "description": "Nombre nuevo del cliente; 'Consumidor Final' si dijo sin nombre."},
-         "estimate_number": {"type": "string", "description": "Opcional: número (o últimos dígitos) si Daniel lo mencionó."}},
+         "estimate_number": {"type": "string", "description": "Opcional: número (o últimos dígitos) si Daniel lo mencionó."},
+         "cliente_nuevo": {"type": "boolean", "description": "true SOLO si la herramienta avisó que el cliente era dudoso y Daniel confirmó que es un cliente nuevo."}},
          "required": ["cliente"]}},
     {"name": "costo_item",
      "description": "SOLO INTERNO: costo de un producto — últimas entradas del proveedor (facturas u órdenes de compra, FOB y liquidado) y costo promedio en libros.",
