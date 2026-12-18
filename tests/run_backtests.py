@@ -1730,6 +1730,14 @@ finally:
     main.fetch_zoho_catalog = _o_cat
     main._customer_ambiguity = _o_amb
     main.zoho_create_estimate = _o_create
+for _n, _real in [("Casa", "COMPAÑIA AZUCARERA HONDUREÑA, S.A."), ("CAHSA", "COMPAÑIA AZUCARERA HONDUREÑA, S.A."),
+                  ("Cenosa", "CEMENTOS DEL NORTE, S.A."), ("Cenosa S.A.", "CEMENTOS DEL NORTE, S.A."),
+                  ("Azunosa", "AZUCARERA DEL NORTE"), ("Azucarera Norte", "AZUCARERA DEL NORTE"),
+                  ("Vihau Electric", "BIJAO ELECTRIC COMPANY S.A. DE C.V."),
+                  ("Bijao Electric Company", "BIJAO ELECTRIC COMPANY S.A. DE C.V.")]:
+    check(f"alias: '{_n}' → {_real}", main._client_alias(_n) == _real, main._client_alias(_n))
+check("alias: 'Casa Lara' no es CAHSA", main._client_alias("Casa Lara") == "")
+check("alias: un alias no se trata como cliente dudoso", main._customer_ambiguity("Cenosa") == [])
 _props = {t["name"]: t["input_schema"]["properties"] for t in main._AGENT_TOOL_DEFS}
 check("cliente: herramientas aceptan cliente_nuevo",
       "cliente_nuevo" in _props["crear_cotizacion"] and "cliente_nuevo" in _props["cambiar_cliente_cotizacion"])

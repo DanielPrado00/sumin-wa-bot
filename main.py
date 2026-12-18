@@ -4893,6 +4893,9 @@ def _authorize_pricebook(from_phone: str, customer_name: str) -> tuple[str, bool
         return customer_name, False, ""
     if not customer_name or customer_name.strip().lower() in ("", "consumidor final"):
         return customer_name or "Consumidor Final", False, ""
+    # v32.5: un alias ('Cenosa', 'Casa') se revisa con su nombre real, para
+    # que la lista de autorizados del console aplique igual.
+    customer_name = _client_alias(customer_name) or customer_name
     if not CONSOLE_API_URL or not INTERNAL_API_TOKEN:
         # Sin console accesible no hay tabla de whitelist — fallback abierto
         # para no romper bot en dev.
@@ -4935,7 +4938,7 @@ def _customer_ambiguity(name: str) -> list[str]:
     clean = (name or "").strip()
     if not clean or clean.lower() == "consumidor final" or _is_test_mode():
         return []
-    if CLIENT_ALIASES.get(_strip_accents(clean).lower()):
+    if _client_alias(clean):
         return []
     token = get_zoho_access_token()
     if not token or not ZOHO_ORG_ID:
@@ -5015,7 +5018,7 @@ def zoho_get_or_create_customer(name: str, phone: str) -> str | None:
         return None
     # v31.8: alias de clientes también en cotizaciones ("Azunosa" en el
     # membrete de un correo → AZUCARERA DEL NORTE, no un cliente nuevo)
-    _alias = CLIENT_ALIASES.get(_strip_accents(clean_name).lower())
+    _alias = _client_alias(clean_name)
     if _alias:
         log_action("ZohoAPI", "customer_alias", f"{clean_name} → {_alias}")
         clean_name = _alias
@@ -7125,8 +7128,39 @@ _INV_CACHE: dict = {"details": {}}
 # Agregar acá los que vaya dando ("hay varios así, se los vamos dando poco a poco").
 CLIENT_ALIASES: dict[str, str] = {
     "azunosa": "AZUCARERA DEL NORTE",
+    "asunosa": "AZUCARERA DEL NORTE",
+    "azucarera norte": "AZUCARERA DEL NORTE",
     "chumbagua": "AZUCARERA CHUMBAGUA",   # compra bajo 2 nombres (+ ENERGIA CHUMBAGUA)
+    # v32.5 (Daniel, 18-dic): siglas y nombres cortos de clientes ya registrados.
+    "cahsa": "COMPAÑIA AZUCARERA HONDUREÑA, S.A.",
+    "casa": "COMPAÑIA AZUCARERA HONDUREÑA, S.A.",       # así sale "CAHSA" en el audio
+    "ca hsa": "COMPAÑIA AZUCARERA HONDUREÑA, S.A.",
+    "azucarera hondurena": "COMPAÑIA AZUCARERA HONDUREÑA, S.A.",
+    "cenosa": "CEMENTOS DEL NORTE, S.A.",
+    "senosa": "CEMENTOS DEL NORTE, S.A.",
+    "cementos norte": "CEMENTOS DEL NORTE, S.A.",
+    "bijao": "BIJAO ELECTRIC COMPANY S.A. DE C.V.",
+    "vijao": "BIJAO ELECTRIC COMPANY S.A. DE C.V.",
+    "vihau": "BIJAO ELECTRIC COMPANY S.A. DE C.V.",      # así lo oyó el audio el 18-dic
+    "bijao electric": "BIJAO ELECTRIC COMPANY S.A. DE C.V.",
+    "vijao electric": "BIJAO ELECTRIC COMPANY S.A. DE C.V.",
+    "vihau electric": "BIJAO ELECTRIC COMPANY S.A. DE C.V.",
 }
+
+
+def _client_alias(name: str) -> str:
+    """v32.5: nombre real en Zoho para un alias ('Cenosa', 'Casa', 'Azunosa'),
+    o '' si no es alias. Ignora tildes, puntuación, 'de/del' y formas legales
+    ('Cenosa S.A.' y 'Azucarera del Norte' también cuentan)."""
+    raw = _strip_accents((name or "").strip()).lower()
+    if not raw:
+        return ""
+    if raw in CLIENT_ALIASES:
+        return CLIENT_ALIASES[raw]
+    toks = [t for t in _normalize_for_match(raw).split()
+            if len(t) >= 2 and t not in _LEGAL_FORM_TOKENS and t not in _STOP_TOKENS
+            and t not in {"compania", "company", "empresa", "cia"}]
+    return CLIENT_ALIASES.get(" ".join(toks), "")
 
 
 def _tool_costo_item(args: dict) -> dict:
@@ -7177,7 +7211,7 @@ def _tool_listar_clientes(args: dict) -> dict:
     if not token:
         return {"error": "sin token Zoho"}
     buscar = (args.get("buscar", "") or "").strip()
-    alias = CLIENT_ALIASES.get(_strip_accents(buscar).lower())
+    alias = _client_alias(buscar)
     if alias:
         args = {**args, "buscar": alias}
     try:
