@@ -2054,7 +2054,10 @@ def try_extract_order_from_image(image_bytes: bytes, mime_type: str = "image/jpe
     try:
         msg = claude.messages.create(
             model="claude-sonnet-4-6",
-            max_tokens=1500,
+            # v32.5: con 1500 las listas largas (fotos de Excel) se cortaban a
+            # media línea → JSON inválido → "Identificamos el producto" con uno
+            # solo (casos 17-dic, ~3.9k caracteres).
+            max_tokens=4000,
             system="Sos un extractor estructurado. Devolvés exclusivamente JSON puro.",
             messages=[{"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": mime_type, "data": b64}},
@@ -2068,6 +2071,8 @@ def try_extract_order_from_image(image_bytes: bytes, mime_type: str = "image/jpe
         data = json.loads(raw)
     except Exception as e:
         log_action("VisionAgent", "extract_order_parse_error", str(e)[:200])
+        if _is_credit_error(e):
+            raise ApiCreditError(str(e)[:200]) from e
         return None
 
     if not isinstance(data, dict) or not data.get("is_order_list"):
@@ -2169,6 +2174,56 @@ def _brain_chain(models: list) -> list:
 def _brain_mark_failed(model: str, err: Exception) -> None:
     _MODEL_COOLDOWN[model] = time.time() + 600
     log_action("Claude", f"brain_error:{model}", str(err)[:200])
+
+
+# v32.5: sin saldo en la cuenta de Anthropic, TODAS las llamadas a Claude dan
+# 400 "credit balance is too low". Antes el bot se lo tragaba: el extractor
+# devolvía [] y respondía "indíqueme qué productos necesita", como si no hubiera
+# entendido (caso real 17-18 dic: 3 audios pidiendo 30 lb de varilla 308 1/8
+# para Vijao Electric). Ahora se reconoce, se le dice la verdad a quien escribe
+# y se avisa a Daniel.
+class ApiCreditError(RuntimeError):
+    """La API de Anthropic rechaza todo por falta de saldo."""
+
+
+def _is_credit_error(err: BaseException) -> bool:
+    s = str(err).lower()
+    return "credit balance is too low" in s or isinstance(err, ApiCreditError)
+
+
+_CREDIT_NOTICE_SENT: dict = {}        # phone -> time del último aviso
+_CREDIT_OWNER_NOTIFIED = {"at": 0.0}
+CREDIT_NOTICE_COOLDOWN_S = 30 * 60
+CREDIT_OWNER_COOLDOWN_S = 60 * 60
+
+
+def _notify_api_credit_outage(phone: str) -> None:
+    """Aviso honesto (una vez cada 30 min por número) + aviso a Daniel (una vez
+    por hora). Nunca debe lanzar: se llama desde el manejo de errores."""
+    now = time.time()
+    digits = re.sub(r"\D", "", phone or "")
+    try:
+        if now - _CREDIT_NOTICE_SENT.get(digits, 0) >= CREDIT_NOTICE_COOLDOWN_S:
+            _CREDIT_NOTICE_SENT[digits] = now
+            if is_trusted_number(digits):
+                wa_send(digits,
+                        "⚠️ No pude procesar tu mensaje: la cuenta de Anthropic "
+                        "(Claude) del bot se quedó sin saldo. Recargá el saldo "
+                        "en la consola de Anthropic (Billing) y volvé a mandar "
+                        "el mensaje.")
+            else:
+                wa_send(digits,
+                        "Gracias por escribirnos. En este momento no puedo "
+                        "procesar su mensaje; un asesor de SUMIN le responderá "
+                        "pronto.")
+        if (digits != DANIEL_PHONE
+                and now - _CREDIT_OWNER_NOTIFIED["at"] >= CREDIT_OWNER_COOLDOWN_S):
+            _CREDIT_OWNER_NOTIFIED["at"] = now
+            wa_send(DANIEL_PHONE,
+                    f"⚠️ Bot sin saldo de Anthropic: no está respondiendo. "
+                    f"Último mensaje sin atender: +{digits}.")
+    except Exception as e:
+        log_action("Claude", "credit_notice_error", str(e)[:160])
 
 
 def _first_text(msg) -> str:
@@ -4479,6 +4534,8 @@ def extract_items_for_quote(text: str, history: list) -> tuple[list[dict], str]:
             return items, customer_name
     except Exception as e:
         log_action("QuoteAgent", "extract_error", str(e))
+        if _is_credit_error(e):
+            raise ApiCreditError(str(e)[:200]) from e
     return [], ""
 
 
@@ -4719,6 +4776,61 @@ def _significant_tokens(s: str) -> set[str]:
     }
 
 
+def _phonetic_es(token: str) -> str:
+    """v32.5: forma 'como suena' de una palabra en español, para cruzar
+    nombres que el audio transcribió con otra ortografía (Vihau ≈ Bijao,
+    Sevilla ≈ Cevilla). b/v iguales, j y g suave → h, h muda, z/c suave → s,
+    ll → y, qu/c/k → k."""
+    t = _strip_accents((token or "").lower())
+    t = re.sub(r"[^a-z0-9ñ]", "", t)
+    t = t.replace("ll", "y").replace("qu", "k")
+    t = re.sub(r"g(?=[ei])", "h", t)
+    t = re.sub(r"c(?=[ei])", "s", t)
+    t = t.replace("v", "b").replace("j", "h").replace("z", "s")
+    t = t.replace("c", "k").replace("h", "")
+    return re.sub(r"(.)\1+", r"\1", t)
+
+
+def _sound_alike(a: str, b: str) -> float:
+    """1.0 si las palabras son iguales o suenan igual (Gomez/Gomes,
+    Sevilla/Cevilla); 0.5 si solo se parecen (Vihau/Bijao, pero también
+    Mario/María), para que eso solo sirva para PREGUNTAR, nunca para
+    escoger el cliente solo; 0.0 si no."""
+    if a == b:
+        return 1.0
+    if len(a) < 4 or len(b) < 4 or a.isdigit() or b.isdigit():
+        return 0.0
+    pa, pb = _phonetic_es(a), _phonetic_es(b)
+    if not pa or not pb:
+        return 0.0
+    if pa == pb:
+        return 1.0
+    from difflib import SequenceMatcher
+    if (pa[0] == pb[0] and abs(len(pa) - len(pb)) <= 1
+            and SequenceMatcher(None, pa, pb).ratio() >= 0.75):
+        return 0.5
+    return 0.0
+
+
+def _sound_alike_overlap(query_tokens: set[str], cand_tokens: set[str]) -> float:
+    """Cuántas palabras de la consulta están en el candidato, exactas o que
+    suenan igual (cada palabra del candidato se usa una sola vez)."""
+    used: set[str] = set()
+    n = 0.0
+    for q in sorted(query_tokens, key=lambda t: (t not in cand_tokens, t)):
+        if q in cand_tokens and q not in used:
+            used.add(q); n += 1
+            continue
+        best, best_c = 0.0, None
+        for c in sorted(cand_tokens - used):
+            w = _sound_alike(q, c)
+            if w > best:
+                best, best_c = w, c
+        if best_c is not None:
+            used.add(best_c); n += best
+    return n
+
+
 def _match_score(query_tokens: set[str], candidate: str) -> float:
     """Score a candidate name 0.0–1.0 by token overlap + sequence ratio.
 
@@ -4734,11 +4846,14 @@ def _match_score(query_tokens: set[str], candidate: str) -> float:
     cand_tokens = _significant_tokens(candidate)
     if not cand_tokens:
         return 0.0
-    overlap = query_tokens & cand_tokens
-    if not overlap:
+    # v32.5: además de la coincidencia exacta, cuenta una palabra que SUENA
+    # igual en español (Gomes/Gomez, b/v, h muda) y media palabra si solo se
+    # parece (Whisper oyó "Vihau" por "Bijao"). Solo palabras de 4+ letras.
+    n_overlap = _sound_alike_overlap(query_tokens, cand_tokens)
+    if not n_overlap:
         return 0.0
-    coverage = len(overlap) / len(query_tokens)
-    jaccard = len(overlap) / len(query_tokens | cand_tokens)
+    coverage = n_overlap / len(query_tokens)
+    jaccard = n_overlap / (len(query_tokens) + len(cand_tokens) - n_overlap)
     try:
         from difflib import SequenceMatcher
         seq = SequenceMatcher(
@@ -4778,6 +4893,9 @@ def _authorize_pricebook(from_phone: str, customer_name: str) -> tuple[str, bool
         return customer_name, False, ""
     if not customer_name or customer_name.strip().lower() in ("", "consumidor final"):
         return customer_name or "Consumidor Final", False, ""
+    # v32.5: un alias ('Cenosa', 'Casa') se revisa con su nombre real, para
+    # que la lista de autorizados del console aplique igual.
+    customer_name = _client_alias(customer_name) or customer_name
     if not CONSOLE_API_URL or not INTERNAL_API_TOKEN:
         # Sin console accesible no hay tabla de whitelist — fallback abierto
         # para no romper bot en dev.
@@ -4810,6 +4928,72 @@ def _authorize_pricebook(from_phone: str, customer_name: str) -> tuple[str, bool
     return customer_name, False, ""
 
 
+def _customer_ambiguity(name: str) -> list[str]:
+    """v32.5: antes de crear una cotización, revisa si el nombre del cliente
+    se parece a VARIOS clientes de Zoho sin que ninguno gane claro. En ese
+    caso zoho_get_or_create_customer crearía un cliente nuevo (así nació
+    'Vihau Electric' el 18-dic en vez de BIJAO ELECTRIC COMPANY). Devuelve
+    los nombres parecidos (máx. 4) para que el bot pregunte; [] si no hay
+    duda, si es Consumidor Final, si hay coincidencia exacta o en pruebas."""
+    clean = (name or "").strip()
+    if not clean or clean.lower() == "consumidor final" or _is_test_mode():
+        return []
+    if _client_alias(clean):
+        return []
+    token = get_zoho_access_token()
+    if not token or not ZOHO_ORG_ID:
+        return []
+    q = _significant_tokens(clean) or set(_normalize_for_match(clean).split())
+    if not q:
+        return []
+    primary = sorted(q, key=len, reverse=True)[0]
+    try:
+        r = httpx.get(
+            "https://www.zohoapis.com/books/v3/contacts",
+            params={"organization_id": ZOHO_ORG_ID, "search_text": primary, "per_page": 50},
+            headers={"Authorization": f"Zoho-oauthtoken {token}"},
+            timeout=10,
+        )
+        contacts = r.json().get("contacts", []) if r.status_code == 200 else []
+    except Exception as e:
+        log_action("ZohoAPI", "customer_ambiguity_error", str(e)[:200])
+        return []
+    return _ambiguous_candidates(clean, q, contacts)
+
+
+def _ambiguous_candidates(clean_name: str, query_tokens: set[str], contacts: list[dict]) -> list[str]:
+    """Misma regla de confianza que zoho_get_or_create_customer: devuelve los
+    candidatos solo cuando hay parecidos y ninguno es claro."""
+    low = clean_name.lower()
+    if any((c.get("contact_name") or "").strip().lower() == low for c in contacts):
+        return []
+    scored = sorted(
+        ((_match_score(query_tokens, c.get("contact_name", "")), c.get("contact_name", ""))
+         for c in contacts if c.get("contact_name")),
+        reverse=True)
+    scored = [x for x in scored if x[0] > 0]
+    if not scored:
+        return []
+    top = scored[0][0]
+    second = scored[1][0] if len(scored) > 1 else 0.0
+    gap = top - second
+    if (top >= 0.6 and gap >= 0.2) or (top >= 0.9 and gap >= 0.1):
+        return []
+    return [n for _sc, n in scored[:4]]
+
+
+def _ambiguity_error(cliente: str, cands: list[str]) -> dict:
+    lista = "; ".join(cands)
+    log_action("ZohoAPI", "customer_ambiguous_ask", f"'{cliente}' → {lista}")
+    return {"error": (
+        f"NO se creó nada: el cliente '{cliente}' no coincide con seguridad con "
+        f"ningún cliente de Zoho. Parecidos: {lista}. Preguntale a Daniel en UNA "
+        "línea a cuál de estos se refiere (el audio puede haber cambiado letras, "
+        "p. ej. V/B). Cuando conteste, volvé a llamar con el nombre exacto del "
+        "cliente que eligió; si dice que es un cliente NUEVO, llamá con "
+        "cliente_nuevo=true.")}
+
+
 def zoho_get_or_create_customer(name: str, phone: str) -> str | None:
     """Return contact_id for the given customer name.
 
@@ -4834,7 +5018,7 @@ def zoho_get_or_create_customer(name: str, phone: str) -> str | None:
         return None
     # v31.8: alias de clientes también en cotizaciones ("Azunosa" en el
     # membrete de un correo → AZUCARERA DEL NORTE, no un cliente nuevo)
-    _alias = CLIENT_ALIASES.get(_strip_accents(clean_name).lower())
+    _alias = _client_alias(clean_name)
     if _alias:
         log_action("ZohoAPI", "customer_alias", f"{clean_name} → {_alias}")
         clean_name = _alias
@@ -6944,8 +7128,39 @@ _INV_CACHE: dict = {"details": {}}
 # Agregar acá los que vaya dando ("hay varios así, se los vamos dando poco a poco").
 CLIENT_ALIASES: dict[str, str] = {
     "azunosa": "AZUCARERA DEL NORTE",
+    "asunosa": "AZUCARERA DEL NORTE",
+    "azucarera norte": "AZUCARERA DEL NORTE",
     "chumbagua": "AZUCARERA CHUMBAGUA",   # compra bajo 2 nombres (+ ENERGIA CHUMBAGUA)
+    # v32.5 (Daniel, 18-dic): siglas y nombres cortos de clientes ya registrados.
+    "cahsa": "COMPAÑIA AZUCARERA HONDUREÑA, S.A.",
+    "casa": "COMPAÑIA AZUCARERA HONDUREÑA, S.A.",       # así sale "CAHSA" en el audio
+    "ca hsa": "COMPAÑIA AZUCARERA HONDUREÑA, S.A.",
+    "azucarera hondurena": "COMPAÑIA AZUCARERA HONDUREÑA, S.A.",
+    "cenosa": "CEMENTOS DEL NORTE, S.A.",
+    "senosa": "CEMENTOS DEL NORTE, S.A.",
+    "cementos norte": "CEMENTOS DEL NORTE, S.A.",
+    "bijao": "BIJAO ELECTRIC COMPANY S.A. DE C.V.",
+    "vijao": "BIJAO ELECTRIC COMPANY S.A. DE C.V.",
+    "vihau": "BIJAO ELECTRIC COMPANY S.A. DE C.V.",      # así lo oyó el audio el 18-dic
+    "bijao electric": "BIJAO ELECTRIC COMPANY S.A. DE C.V.",
+    "vijao electric": "BIJAO ELECTRIC COMPANY S.A. DE C.V.",
+    "vihau electric": "BIJAO ELECTRIC COMPANY S.A. DE C.V.",
 }
+
+
+def _client_alias(name: str) -> str:
+    """v32.5: nombre real en Zoho para un alias ('Cenosa', 'Casa', 'Azunosa'),
+    o '' si no es alias. Ignora tildes, puntuación, 'de/del' y formas legales
+    ('Cenosa S.A.' y 'Azucarera del Norte' también cuentan)."""
+    raw = _strip_accents((name or "").strip()).lower()
+    if not raw:
+        return ""
+    if raw in CLIENT_ALIASES:
+        return CLIENT_ALIASES[raw]
+    toks = [t for t in _normalize_for_match(raw).split()
+            if len(t) >= 2 and t not in _LEGAL_FORM_TOKENS and t not in _STOP_TOKENS
+            and t not in {"compania", "company", "empresa", "cia"}]
+    return CLIENT_ALIASES.get(" ".join(toks), "")
 
 
 def _tool_costo_item(args: dict) -> dict:
@@ -6996,7 +7211,7 @@ def _tool_listar_clientes(args: dict) -> dict:
     if not token:
         return {"error": "sin token Zoho"}
     buscar = (args.get("buscar", "") or "").strip()
-    alias = CLIENT_ALIASES.get(_strip_accents(buscar).lower())
+    alias = _client_alias(buscar)
     if alias:
         args = {**args, "buscar": alias}
     try:
@@ -7243,6 +7458,10 @@ def _tool_crear_cotizacion(args: dict, ctx: dict) -> dict:
                    f"{row['destino']} peso={peso} L{fcalc['total']}")
 
     customer_name, _down, _msg = _authorize_pricebook(from_number, cliente)
+    if not args.get("cliente_nuevo"):
+        _cands = _customer_ambiguity(customer_name)
+        if _cands:
+            return _ambiguity_error(customer_name, _cands)
     estimate = zoho_create_estimate(customer_name, from_number, line_items)
     if not estimate:
         return {"error": "Zoho rechazó la cotización (no se creó). Revisá cliente e items."}
@@ -7323,6 +7542,10 @@ def _tool_cambiar_cliente_cotizacion(args: dict, ctx: dict) -> dict:
         return {"error": f"solo puedo cambiar la última cotización de este chat ({num}). "
                          "Para otra, que Daniel diga 'a la que termina en NNNN…'."}
     customer_name, _down, _msg = _authorize_pricebook(from_number, cliente)
+    if not args.get("cliente_nuevo"):
+        _cands = _customer_ambiguity(customer_name)
+        if _cands:
+            return _ambiguity_error(customer_name, _cands)
     if _is_test_mode():
         customer_id = "TEST-CUSTOMER"
     else:
@@ -7378,13 +7601,15 @@ _AGENT_TOOL_DEFS = [
              "required": ["item_id", "cantidad"]}},
          "flete_destino": {"type": "string", "description": "Ciudad o lugar del envío, SOLO si Daniel pidió envío/flete."},
          "flete_origen": {"type": "string", "description": "Solo si dijo 'desde Tegucigalpa'. Por defecto San Pedro Sula."},
-         "flete_peso_lbs": {"type": "number", "description": "Peso del envío en libras, solo si Daniel lo dicta o si el pedido no tiene peso propio (accesorios)."}},
+         "flete_peso_lbs": {"type": "number", "description": "Peso del envío en libras, solo si Daniel lo dicta o si el pedido no tiene peso propio (accesorios)."},
+         "cliente_nuevo": {"type": "boolean", "description": "true SOLO si la herramienta avisó que el cliente era dudoso y Daniel confirmó que es un cliente nuevo."}},
          "required": ["cliente", "items"]}},
     {"name": "cambiar_cliente_cotizacion",
      "description": "Cambia el CLIENTE de la última cotización creada en este chat (la misma estimación en Zoho, sin duplicar) y le reenvía el PDF a Daniel. Usala cuando diga 'ponela a nombre de X', 'era consumidor final' o corrija el nombre justo después de crearla.",
      "input_schema": {"type": "object", "properties": {
          "cliente": {"type": "string", "description": "Nombre nuevo del cliente; 'Consumidor Final' si dijo sin nombre."},
-         "estimate_number": {"type": "string", "description": "Opcional: número (o últimos dígitos) si Daniel lo mencionó."}},
+         "estimate_number": {"type": "string", "description": "Opcional: número (o últimos dígitos) si Daniel lo mencionó."},
+         "cliente_nuevo": {"type": "boolean", "description": "true SOLO si la herramienta avisó que el cliente era dudoso y Daniel confirmó que es un cliente nuevo."}},
          "required": ["cliente"]}},
     {"name": "costo_item",
      "description": "SOLO INTERNO: costo de un producto — últimas entradas del proveedor (facturas u órdenes de compra, FOB y liquidado) y costo promedio en libros.",
@@ -7655,6 +7880,7 @@ def internal_agent_respond(from_number: str, from_name: str, text: str, state: d
     ctx = {"from_number": from_number, "from_name": from_name, "state": state,
            "notes": [], "quote_sent": False, "quote_changed": False}
     response_text = None
+    last_err = None
     for model in _brain_chain([AGENT_BRAIN_MODEL, SALES_BRAIN_MODEL,
                                SALES_BRAIN_FALLBACK_MODEL]):
         try:
@@ -7662,10 +7888,15 @@ def internal_agent_respond(from_number: str, from_name: str, text: str, state: d
             log_action("Agent", f"brain_ok:{model}", f"msgs={len(msgs)}")
             break
         except Exception as e:
+            last_err = e
             _brain_mark_failed(model, e)
             if ctx["quote_sent"]:
                 response_text = ""     # la cotización ya salió: no reintentar
                 break
+            if _is_credit_error(e):
+                break                  # sin saldo: ningún modelo va a responder
+    if response_text is None and last_err is not None and _is_credit_error(last_err):
+        raise ApiCreditError(str(last_err)[:200])
     if response_text is None:
         # Todos los modelos fallaron y no se creó nada: flujo anterior.
         log_action("Agent", "loop_error_fallback_legacy", text[:80])
@@ -8439,6 +8670,8 @@ def orchestrate(message_data: dict):
                         # un mensaje que falla no debe tumbar a los que hacen fila
                         log_action("Orchestrator", "error",
                                    f"{type(e).__name__}: {str(e)[:160]}")
+                        if _is_credit_error(e):
+                            _notify_api_credit_outage(phone)
                         if _is_test_mode():
                             raise
     finally:

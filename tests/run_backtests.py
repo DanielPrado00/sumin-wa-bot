@@ -1644,6 +1644,104 @@ check("clientes: la regla de NO revelar el modelo de antorcha entra al hablar de
       "NO REVELAR EL MODELO DE ANTORCHA" in _sys_p and "foto del\n    difusor" in main.SUMIN_SYSTEM)
 
 
+# -- k) v32.5: sin saldo en Anthropic (17-18 dic)
+section("v32.5 Sin saldo en Anthropic")
+_credit_msg = ("Error code: 400 - {'type': 'error', 'error': {'type': "
+               "'invalid_request_error', 'message': 'Your credit balance is too "
+               "low to access the Anthropic API.'}}")
+check("credit: reconoce el error de saldo", main._is_credit_error(Exception(_credit_msg)))
+check("credit: otro error no cuenta", not main._is_credit_error(Exception("overloaded_error")))
+_orig_create = main.claude.messages.create
+def _boom(**kw):
+    raise Exception(_credit_msg)
+main.claude.messages.create = _boom
+try:
+    try:
+        main.extract_items_for_quote("cotizame 30 libras de varilla 308 1/8 a nombre de Vijao Electric", [])
+        _raised = False
+    except main.ApiCreditError:
+        _raised = True
+    check("credit: el extractor ya no devuelve [] callado (no más 'indíqueme qué productos')", _raised)
+    try:
+        main.try_extract_order_from_image(b"x", "image/jpeg")
+        _raised = False
+    except main.ApiCreditError:
+        _raised = True
+    check("credit: la lectura de fotos también lo avisa", _raised)
+finally:
+    main.claude.messages.create = _orig_create
+main._CREDIT_NOTICE_SENT.clear(); main._CREDIT_OWNER_NOTIFIED["at"] = 0.0
+main._TEST_STATE.capture = []
+main._notify_api_credit_outage("50431742019")    # interno (Eva)
+main._notify_api_credit_outage("50431742019")    # repetido: no vuelve a avisar
+_cap = list(main._TEST_STATE.capture)
+check("credit: aviso al interno + a Daniel, una sola vez",
+      len(_cap) == 2 and _cap[0]["to"] == "50431742019" and "saldo" in _cap[0]["text"]
+      and _cap[1]["to"] == main.DANIEL_PHONE)
+main._TEST_STATE.capture = []
+main._notify_api_credit_outage("50499990000")    # cliente externo
+_cap = list(main._TEST_STATE.capture)
+check("credit: al cliente externo no se le habla de saldo ni de Anthropic",
+      len(_cap) == 1 and "asesor" in _cap[0]["text"] and "Anthropic" not in _cap[0]["text"])
+main._TEST_STATE.capture = None
+main._CREDIT_NOTICE_SENT.clear(); main._CREDIT_OWNER_NOTIFIED["at"] = 0.0
+
+section("v32.5 Cliente dudoso: preguntar en vez de crear")
+_cs = [{"contact_name": n, "contact_id": str(i)} for i, n in enumerate([
+    "BIJAO ELECTRIC COMPANY S.A. DE C.V.", "ELECTRIC SOLAR", "OSORIO ELECTRIC",
+    "INVERSIONES J R ELECTRIC", "DIAMOND ELECTRIC COMPANY,S DE R.L",
+    "AZUCARERA DEL NORTE", "AZUCARERA CHOLUTECA", "MARIA LOPEZ"])]
+def _amb(n):
+    return main._ambiguous_candidates(n, main._significant_tokens(n), _cs)
+check("cliente: 'Vihau Electric' (audio) pregunta y propone BIJAO primero",
+      _amb("Vihau Electric")[:1] == ["BIJAO ELECTRIC COMPANY S.A. DE C.V."], str(_amb("Vihau Electric")))
+check("cliente: 'Vijao Electric' (v/b) cruza con BIJAO sin preguntar", _amb("Vijao Electric") == [])
+check("cliente: 'Bijao Electric' cruza directo", _amb("Bijao Electric") == [])
+check("cliente: 'Azucarera' sola pregunta entre las dos",
+      set(_amb("Azucarera")[:2]) == {"AZUCARERA DEL NORTE", "AZUCARERA CHOLUTECA"})
+check("cliente: 'Asucarera del Norte' (z/s) cruza directo", _amb("Asucarera del Norte") == [])
+check("cliente: nombre nuevo sin parecidos no pregunta", _amb("Ferreteria Lara") == [])
+check("cliente: 'Mario Lopez' no se vuelve MARIA LOPEZ sola",
+      main._match_score(main._significant_tokens("Mario Lopez"), "MARIA LOPEZ") < 0.9)
+check("cliente: sonido igual b/v, h muda", main._sound_alike("vihau", "bijao") == 0.5
+      and main._sound_alike("gomez", "gomes") == 1.0 and main._sound_alike("hidalgo", "idalgo") == 1.0)
+_o_amb = main._customer_ambiguity
+_o_create = main.zoho_create_estimate
+_created = []
+_o_cat = main.fetch_zoho_catalog
+main._customer_ambiguity = lambda n: ["BIJAO ELECTRIC COMPANY S.A. DE C.V.", "ELECTRIC SOLAR"]
+main.zoho_create_estimate = lambda *a, **k: _created.append(a) or None
+_cat = [{"item_id": "er308", "item_name": 'VARILLA DE APORTE ER308L 1/8" X 39"', "unit": "LB", "rate": 285.0}]
+main.fetch_zoho_catalog = lambda: _cat
+try:
+    _iid = "er308"
+    _r = main._tool_crear_cotizacion(
+        {"cliente": "Vihau Electric", "items": [{"item_id": _iid, "cantidad": 30, "unidad": "LB"}]},
+        {"from_number": "50497041381", "state": None})
+    check("cliente: crear_cotizacion con cliente dudoso NO crea nada y pide preguntar",
+          not _created and "BIJAO" in str(_r.get("error", "")) and "cliente_nuevo" in str(_r.get("error", "")),
+          str(_r)[:200])
+    _r2 = main._tool_crear_cotizacion(
+        {"cliente": "Vihau Electric", "cliente_nuevo": True,
+         "items": [{"item_id": _iid, "cantidad": 30, "unidad": "LB"}]},
+        {"from_number": "50497041381", "state": None})
+    check("cliente: con cliente_nuevo=true sí sigue a crear", bool(_created), str(_r2)[:200])
+finally:
+    main.fetch_zoho_catalog = _o_cat
+    main._customer_ambiguity = _o_amb
+    main.zoho_create_estimate = _o_create
+for _n, _real in [("Casa", "COMPAÑIA AZUCARERA HONDUREÑA, S.A."), ("CAHSA", "COMPAÑIA AZUCARERA HONDUREÑA, S.A."),
+                  ("Cenosa", "CEMENTOS DEL NORTE, S.A."), ("Cenosa S.A.", "CEMENTOS DEL NORTE, S.A."),
+                  ("Azunosa", "AZUCARERA DEL NORTE"), ("Azucarera Norte", "AZUCARERA DEL NORTE"),
+                  ("Vihau Electric", "BIJAO ELECTRIC COMPANY S.A. DE C.V."),
+                  ("Bijao Electric Company", "BIJAO ELECTRIC COMPANY S.A. DE C.V.")]:
+    check(f"alias: '{_n}' → {_real}", main._client_alias(_n) == _real, main._client_alias(_n))
+check("alias: 'Casa Lara' no es CAHSA", main._client_alias("Casa Lara") == "")
+check("alias: un alias no se trata como cliente dudoso", main._customer_ambiguity("Cenosa") == [])
+_props = {t["name"]: t["input_schema"]["properties"] for t in main._AGENT_TOOL_DEFS}
+check("cliente: herramientas aceptan cliente_nuevo",
+      "cliente_nuevo" in _props["crear_cotizacion"] and "cliente_nuevo" in _props["cambiar_cliente_cotizacion"])
+
 # ─── Resumen final ─────────────────────────────────────────────────────────
 print()
 total = len(results)
