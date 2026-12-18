@@ -1644,6 +1644,48 @@ check("clientes: la regla de NO revelar el modelo de antorcha entra al hablar de
       "NO REVELAR EL MODELO DE ANTORCHA" in _sys_p and "foto del\n    difusor" in main.SUMIN_SYSTEM)
 
 
+# -- k) v32.5: sin saldo en Anthropic (17-18 dic)
+section("v32.5 Sin saldo en Anthropic")
+_credit_msg = ("Error code: 400 - {'type': 'error', 'error': {'type': "
+               "'invalid_request_error', 'message': 'Your credit balance is too "
+               "low to access the Anthropic API.'}}")
+check("credit: reconoce el error de saldo", main._is_credit_error(Exception(_credit_msg)))
+check("credit: otro error no cuenta", not main._is_credit_error(Exception("overloaded_error")))
+_orig_create = main.claude.messages.create
+def _boom(**kw):
+    raise Exception(_credit_msg)
+main.claude.messages.create = _boom
+try:
+    try:
+        main.extract_items_for_quote("cotizame 30 libras de varilla 308 1/8 a nombre de Vijao Electric", [])
+        _raised = False
+    except main.ApiCreditError:
+        _raised = True
+    check("credit: el extractor ya no devuelve [] callado (no más 'indíqueme qué productos')", _raised)
+    try:
+        main.try_extract_order_from_image(b"x", "image/jpeg")
+        _raised = False
+    except main.ApiCreditError:
+        _raised = True
+    check("credit: la lectura de fotos también lo avisa", _raised)
+finally:
+    main.claude.messages.create = _orig_create
+main._CREDIT_NOTICE_SENT.clear(); main._CREDIT_OWNER_NOTIFIED["at"] = 0.0
+main._TEST_STATE.capture = []
+main._notify_api_credit_outage("50431742019")    # interno (Eva)
+main._notify_api_credit_outage("50431742019")    # repetido: no vuelve a avisar
+_cap = list(main._TEST_STATE.capture)
+check("credit: aviso al interno + a Daniel, una sola vez",
+      len(_cap) == 2 and _cap[0]["to"] == "50431742019" and "saldo" in _cap[0]["text"]
+      and _cap[1]["to"] == main.DANIEL_PHONE)
+main._TEST_STATE.capture = []
+main._notify_api_credit_outage("50499990000")    # cliente externo
+_cap = list(main._TEST_STATE.capture)
+check("credit: al cliente externo no se le habla de saldo ni de Anthropic",
+      len(_cap) == 1 and "asesor" in _cap[0]["text"] and "Anthropic" not in _cap[0]["text"])
+main._TEST_STATE.capture = None
+main._CREDIT_NOTICE_SENT.clear(); main._CREDIT_OWNER_NOTIFIED["at"] = 0.0
+
 # ─── Resumen final ─────────────────────────────────────────────────────────
 print()
 total = len(results)

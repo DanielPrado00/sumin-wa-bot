@@ -2054,7 +2054,10 @@ def try_extract_order_from_image(image_bytes: bytes, mime_type: str = "image/jpe
     try:
         msg = claude.messages.create(
             model="claude-sonnet-4-6",
-            max_tokens=1500,
+            # v32.5: con 1500 las listas largas (fotos de Excel) se cortaban a
+            # media línea → JSON inválido → "Identificamos el producto" con uno
+            # solo (casos 17-dic, ~3.9k caracteres).
+            max_tokens=4000,
             system="Sos un extractor estructurado. Devolvés exclusivamente JSON puro.",
             messages=[{"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": mime_type, "data": b64}},
@@ -2068,6 +2071,8 @@ def try_extract_order_from_image(image_bytes: bytes, mime_type: str = "image/jpe
         data = json.loads(raw)
     except Exception as e:
         log_action("VisionAgent", "extract_order_parse_error", str(e)[:200])
+        if _is_credit_error(e):
+            raise ApiCreditError(str(e)[:200]) from e
         return None
 
     if not isinstance(data, dict) or not data.get("is_order_list"):
@@ -2169,6 +2174,56 @@ def _brain_chain(models: list) -> list:
 def _brain_mark_failed(model: str, err: Exception) -> None:
     _MODEL_COOLDOWN[model] = time.time() + 600
     log_action("Claude", f"brain_error:{model}", str(err)[:200])
+
+
+# v32.5: sin saldo en la cuenta de Anthropic, TODAS las llamadas a Claude dan
+# 400 "credit balance is too low". Antes el bot se lo tragaba: el extractor
+# devolvía [] y respondía "indíqueme qué productos necesita", como si no hubiera
+# entendido (caso real 17-18 dic: 3 audios pidiendo 30 lb de varilla 308 1/8
+# para Vijao Electric). Ahora se reconoce, se le dice la verdad a quien escribe
+# y se avisa a Daniel.
+class ApiCreditError(RuntimeError):
+    """La API de Anthropic rechaza todo por falta de saldo."""
+
+
+def _is_credit_error(err: BaseException) -> bool:
+    s = str(err).lower()
+    return "credit balance is too low" in s or isinstance(err, ApiCreditError)
+
+
+_CREDIT_NOTICE_SENT: dict = {}        # phone -> time del último aviso
+_CREDIT_OWNER_NOTIFIED = {"at": 0.0}
+CREDIT_NOTICE_COOLDOWN_S = 30 * 60
+CREDIT_OWNER_COOLDOWN_S = 60 * 60
+
+
+def _notify_api_credit_outage(phone: str) -> None:
+    """Aviso honesto (una vez cada 30 min por número) + aviso a Daniel (una vez
+    por hora). Nunca debe lanzar: se llama desde el manejo de errores."""
+    now = time.time()
+    digits = re.sub(r"\D", "", phone or "")
+    try:
+        if now - _CREDIT_NOTICE_SENT.get(digits, 0) >= CREDIT_NOTICE_COOLDOWN_S:
+            _CREDIT_NOTICE_SENT[digits] = now
+            if is_trusted_number(digits):
+                wa_send(digits,
+                        "⚠️ No pude procesar tu mensaje: la cuenta de Anthropic "
+                        "(Claude) del bot se quedó sin saldo. Recargá el saldo "
+                        "en la consola de Anthropic (Billing) y volvé a mandar "
+                        "el mensaje.")
+            else:
+                wa_send(digits,
+                        "Gracias por escribirnos. En este momento no puedo "
+                        "procesar su mensaje; un asesor de SUMIN le responderá "
+                        "pronto.")
+        if (digits != DANIEL_PHONE
+                and now - _CREDIT_OWNER_NOTIFIED["at"] >= CREDIT_OWNER_COOLDOWN_S):
+            _CREDIT_OWNER_NOTIFIED["at"] = now
+            wa_send(DANIEL_PHONE,
+                    f"⚠️ Bot sin saldo de Anthropic: no está respondiendo. "
+                    f"Último mensaje sin atender: +{digits}.")
+    except Exception as e:
+        log_action("Claude", "credit_notice_error", str(e)[:160])
 
 
 def _first_text(msg) -> str:
@@ -4479,6 +4534,8 @@ def extract_items_for_quote(text: str, history: list) -> tuple[list[dict], str]:
             return items, customer_name
     except Exception as e:
         log_action("QuoteAgent", "extract_error", str(e))
+        if _is_credit_error(e):
+            raise ApiCreditError(str(e)[:200]) from e
     return [], ""
 
 
@@ -7655,6 +7712,7 @@ def internal_agent_respond(from_number: str, from_name: str, text: str, state: d
     ctx = {"from_number": from_number, "from_name": from_name, "state": state,
            "notes": [], "quote_sent": False, "quote_changed": False}
     response_text = None
+    last_err = None
     for model in _brain_chain([AGENT_BRAIN_MODEL, SALES_BRAIN_MODEL,
                                SALES_BRAIN_FALLBACK_MODEL]):
         try:
@@ -7662,10 +7720,15 @@ def internal_agent_respond(from_number: str, from_name: str, text: str, state: d
             log_action("Agent", f"brain_ok:{model}", f"msgs={len(msgs)}")
             break
         except Exception as e:
+            last_err = e
             _brain_mark_failed(model, e)
             if ctx["quote_sent"]:
                 response_text = ""     # la cotización ya salió: no reintentar
                 break
+            if _is_credit_error(e):
+                break                  # sin saldo: ningún modelo va a responder
+    if response_text is None and last_err is not None and _is_credit_error(last_err):
+        raise ApiCreditError(str(last_err)[:200])
     if response_text is None:
         # Todos los modelos fallaron y no se creó nada: flujo anterior.
         log_action("Agent", "loop_error_fallback_legacy", text[:80])
@@ -8439,6 +8502,8 @@ def orchestrate(message_data: dict):
                         # un mensaje que falla no debe tumbar a los que hacen fila
                         log_action("Orchestrator", "error",
                                    f"{type(e).__name__}: {str(e)[:160]}")
+                        if _is_credit_error(e):
+                            _notify_api_credit_outage(phone)
                         if _is_test_mode():
                             raise
     finally:
