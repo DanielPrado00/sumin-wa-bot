@@ -1644,6 +1644,86 @@ check("clientes: la regla de NO revelar el modelo de antorcha entra al hablar de
       "NO REVELAR EL MODELO DE ANTORCHA" in _sys_p and "foto del\n    difusor" in main.SUMIN_SYSTEM)
 
 
+# ─── 23. Aleación de alambre como restricción (v32.5, EST-007677) ─────────
+section("23. E71T-GS no es ER308L (v32.5)")
+check("alloys: E71T-GS / ER70S-6 / E71T-1C/1M en forma canónica",
+      main._extract_wire_alloys("rollo de E71T-GS 0.035") == {"E71TGS"}
+      and main._extract_wire_alloys('MICROALAMBRE COBRIZ ER70S-6 0.035"') == {"ER70S6"}
+      and main._extract_wire_alloys('MICROALAMBRE E71T-1C/1M 0.045"') == {"E71T1C1M"}
+      and main._extract_wire_alloys("MICROALAMBRE E71TGS 0.035 2LBS") == {"E71TGS"})
+check("alloys: E71T-1 ~ E71T-1C/1M pero E71T-1 ≠ E71T-11 y E71T-GS ≠ ER308L",
+      main._alloy_codes_compatible("E71T1", "E71T1C1M")
+      and not main._alloy_codes_compatible("E71T1", "E71T11")
+      and not main._alloy_codes_compatible("E71TGS", "ER308L"))
+check("alloys: electrodo 8018-B2 / 6011 no cuenta como alambre",
+      main._extract_wire_alloys("ELECTRODO 8018-B2 DE 1/8") == set()
+      and main._extract_wire_alloys("ELECTRODO 6011 DE 1/8 A.A.") == set())
+
+_CAT_GS = [
+    {"item_id": "E8018", "sku": "8018B2", "item_name": "ELECTRODO 8018-B2 DE 1/8", "unit": "LB", "rate": 210.0, "stock_on_hand": 500},
+    {"item_id": "R308LB", "sku": "6010037", "item_name": 'MICROALAMBRE ER308L 0.035" DE 11 LBS', "unit": "LB", "rate": 221.55, "stock_on_hand": 11},
+    {"item_id": "R308R", "sku": "6010056", "item_name": 'MICROALAMBRE ER308L 0.035" 11 LBS', "unit": "ROLLO", "rate": 1497.96, "stock_on_hand": 82},
+    {"item_id": "GS30LB", "sku": "6010043", "item_name": 'MICROALAMBRE E71T-GS 0.030" 10LBS', "unit": "LB", "rate": 166, "stock_on_hand": 30},
+    {"item_id": "GS35_2", "sku": "HANK-GS35-2", "item_name": 'MICROALAMBRE E71T-GS 0.035" 2 LBS A.A.', "unit": "ROLLO", "rate": 298.13, "stock_on_hand": 357},
+    {"item_id": "GS35_10", "sku": "6010055", "item_name": 'MICROALAMBRE E71T-GS 0.035"(0.9mm) 10 LBS A.A.', "unit": "ROLLO", "rate": 1045.44, "stock_on_hand": 131, "brand": "American Alloy"},
+    {"item_id": "GS35_W", "sku": "6010055-WELPRO", "item_name": 'MICROALAMBRE E71T-GS 0.035"(0.9mm) 10 LBS WELPRO', "unit": "ROLLO", "rate": 1888, "stock_on_hand": 0},
+    {"item_id": "T11", "sku": "6010056-VICTORY", "item_name": 'MICROALAMBRE E71T-11 0.035"(0.9mm) 10 LBS', "unit": "ROLLO", "rate": 1830.6, "stock_on_hand": 5},
+]
+_by = {it["item_id"]: it for it in _CAT_GS}
+_Q = "E71T-GS, 0.035, 11 libras"
+_ranked = main._prefilter_catalog(_Q, _CAT_GS, top_n=10)
+check("prefilter: con E71T-GS pedido, el ER308L de 11 lb ya no queda primero",
+      _ranked and "E71T-GS" in _ranked[0]["item_name"]
+      and all("ER308L" not in it["item_name"] for it in _ranked[:3]),
+      str([it["item_name"] for it in _ranked[:3]]))
+check("guard aleación: ER308L elegido por E71T-GS 0.035 de 11 → E71T-GS 0.035 de 10 A.A.",
+      (main._enforce_alloy_match(_Q, _by["R308R"], _ranked) or {}).get("item_id") == "GS35_10")
+check("guard peso: E71T-GS de 10 con pedido de 11 NO salta al ER308L de 11",
+      (main._enforce_weight_match(_Q, _by["GS35_10"], _CAT_GS) or {}).get("item_id") == "GS35_10")
+check("guard aleación: pedido de alambre sin código no se toca",
+      main._enforce_alloy_match("microalambre 0.035 11 libras", _by["R308R"], _CAT_GS) is _by["R308R"])
+check("guard aleación: E71T-11 no sustituye a E71T-GS",
+      (main._enforce_alloy_match("E71T-GS 0.035 10 lbs", _by["T11"], _CAT_GS) or {}).get("item_id") == "GS35_10")
+
+_orig23 = {k: getattr(main, k) for k in ("fetch_zoho_catalog",)}
+_orig_create23 = main.claude.messages.create
+main.fetch_zoho_catalog = lambda: _CAT_GS
+try:
+    for _llm_answer, _lbl in (("6010037", "Haiku elige el ER308L"), ("NINGUNO", "Haiku dice NINGUNO")):
+        main.claude.messages.create = MagicMock(return_value=MagicMock(content=[MagicMock(text=_llm_answer)]))
+        _pc = {"line_items": [{"item_id": "E8018", "name": "ELECTRODO 8018-B2 DE 1/8",
+                               "quantity": 100.0, "unit": "LB", "rate": 210.0}]}
+        _ok, _err = main._apply_one_correction(
+            _pc, {"item_index": 1, "field": "product",
+                  "new_value": "Aquí va el rollo de E71T-GS, 0.035, 11 libras."})
+        _li = _pc["line_items"][0]
+        check(f"EST-007677 ({_lbl}): 8018 de 100 LB → 1 ROLLO de E71T-GS 0.035 de 10 lb",
+              _ok and _li["item_id"] == "GS35_10" and _li["quantity"] == 1 and _li["unit"] == "ROLLO",
+              f"ok={_ok} err={_err} li={_li}")
+    _pc = {"line_items": [{"item_id": "GS35_10", "name": 'MICROALAMBRE E71T-GS 0.035"(0.9mm) 10 LBS A.A.',
+                           "quantity": 1.0, "unit": "ROLLO", "rate": 1045.44}]}
+    _ok, _ = main._apply_one_correction(_pc, {"item_index": 1, "field": "quantity", "new_value": 10},
+                                        user_text="o 10 libras")
+    check("'o 10 libras' sobre el rollo de 10 lb no lo vuelve 10 rollos",
+          _ok and _pc["line_items"][0]["quantity"] == 1 and _pc["line_items"][0]["item_id"] == "GS35_10")
+    main.claude.messages.create = MagicMock(return_value=MagicMock(content=[MagicMock(text="HANK-GS35-2")]))
+    _ok, _ = main._apply_one_correction(_pc, {"item_index": 1, "field": "quantity", "new_value": 2},
+                                        user_text="mejor de 2 libras")
+    check("'de 2 libras' sobre el rollo de 10 lb cambia al rollo de 2 lb, cantidad igual",
+          _ok and _pc["line_items"][0]["item_id"] == "GS35_2" and _pc["line_items"][0]["quantity"] == 1,
+          str(_pc["line_items"][0]))
+    _pc = {"line_items": [{"item_id": "GS35_10", "name": 'MICROALAMBRE E71T-GS 0.035"(0.9mm) 10 LBS A.A.',
+                           "quantity": 1.0, "unit": "ROLLO", "rate": 1045.44}]}
+    _ok, _ = main._apply_one_correction(_pc, {"item_index": 1, "field": "quantity", "new_value": 3},
+                                        user_text="son 3 rollos")
+    check("'son 3 rollos' sigue siendo cantidad 3",
+          _ok and _pc["line_items"][0]["quantity"] == 3)
+finally:
+    for k, v in _orig23.items():
+        setattr(main, k, v)
+    main.claude.messages.create = _orig_create23
+
+
 # ─── Resumen final ─────────────────────────────────────────────────────────
 print()
 total = len(results)
